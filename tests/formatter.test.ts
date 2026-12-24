@@ -5,6 +5,7 @@ import {
   extractStickers,
   mdToTelegramHtml,
   splitTelegramText,
+  stripCustomEmoji,
   stripDeliveryTags,
   stripThinkTags,
   wrapMarkdownTables,
@@ -13,6 +14,18 @@ import {
 describe("Telegram Formatter & Markdown Converter", () => {
   test("escapeHtml escapes basic HTML special chars", () => {
     expect(escapeHtml("1 < 2 & 3 > 0")).toBe("1 &lt; 2 &amp; 3 &gt; 0");
+  });
+
+  test("mdToRichHtml keeps native <footer> blocks while standard HTML escapes them", async () => {
+    const { mdToRichHtml } = await import("../src/services/formatter");
+    expect(mdToRichHtml("Answer\n\n<footer>⏱ 1.2s</footer>")).toContain("<footer>⏱ 1.2s</footer>");
+    expect(mdToTelegramHtml("Answer\n\n<footer>⏱ 1.2s</footer>")).toContain("&lt;footer&gt;");
+  });
+
+  test("stripCustomEmoji falls back to plain emoji text", () => {
+    expect(
+      stripCustomEmoji('Hi <tg-emoji emoji-id="123">✨</tg-emoji> <b>x</b> <tg-emoji emoji-id="456"/>'),
+    ).toBe("Hi ✨ <b>x</b> ");
   });
 
   test("stripThinkTags removes think/thought tags", () => {

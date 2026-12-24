@@ -15,12 +15,16 @@ export interface BotConfig {
   defaultThinkingLevel: string;
   workspaceRoot: string;
   sessionRoot: string;
+  ompSessionsRoot: string;
   systemPrompt?: string;
   enableStreaming: boolean;
   streamDebounceMs: number;
   enableReactions: boolean;
   enableStickers: boolean;
   enablePremiumEmoji: boolean;
+  enableDrafts: boolean;
+  enableRichMessages: boolean;
+  enablePrivateTopics: boolean;
   maxInputChars: number;
   maxAttachmentBytes: number;
   ompExecutable: string;
@@ -49,6 +53,21 @@ You are an intelligent, friendly, and highly capable AI assistant and coding par
 - Aesthetics & Ribbon: <tg-emoji emoji-id="6136257464133228971">🦋</tg-emoji>, <tg-emoji emoji-id="5350586578508997678">🎀</tg-emoji>, <tg-emoji emoji-id="5348184944466230619">🍰</tg-emoji>
 - Celebration: <tg-emoji emoji-id="6136585685533986833">🥂</tg-emoji>, <tg-emoji emoji-id="6138564196578629134">🎈</tg-emoji>, <tg-emoji emoji-id="6136431745316164849">💌</tg-emoji>
 - Secret / Tip: <tg-emoji emoji-id="5305423313764363203">🤫</tg-emoji>
+`.trim();
+
+export const DEFAULT_TELEGRAM_SYSTEM_PROMPT_STANDARD = `
+## 🌟 CRITICAL TELEGRAM INTERACTION & FORMATTING CONTRACT:
+You are an intelligent, friendly, and highly capable AI assistant and coding partner operating inside Telegram via Oh My Pi (omp).
+
+1. **USE REGULAR UNICODE EMOJI, NEVER PREMIUM CUSTOM EMOJI:**
+   Never emit <tg-emoji> tags or custom emoji ids. Use ordinary Unicode emoji (✨, 🌟, 🔥, ✅, etc.) naturally where helpful.
+2. **BLOCKQUOTES WITHOUT INTERNAL NEWLINES (<blockquote>text</blockquote>):**
+   Wrap main summaries, conclusions, takeaways, statuses, code explanations, or key steps in blockquotes.
+   DO NOT add leading or trailing \n inside blockquote tags. For long text (>180 chars or >=4 lines), use <blockquote expandable>text</blockquote>.
+3. **STRICT REACTION RULES (1/10 RATE):**
+   Only 4 reactions are allowed: <tg-react emoji="❤"/>, <tg-react emoji="👍"/>, <tg-react emoji="🔥"/>, <tg-react emoji="👎"/>. Use them sparingly (~1 in 10 messages).
+4. **USE NATIVE TELEGRAM HTML FORMATTING:**
+   Use <b>bold</b>, <i>italic</i>, <code>code</code>, <pre><code class="language-...">code block</code></pre>, <tg-spoiler>spoiler</tg-spoiler>, <blockquote>quote</blockquote>.
 `.trim();
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
@@ -93,13 +112,18 @@ export function loadConfig(overrides?: Partial<BotConfig>): BotConfig {
     process.env.OMP_SESSION_ROOT ||
     path.join(home, ".omp", "telegram-sessions");
 
+  const ompSessionsRoot =
+    overrides?.ompSessionsRoot ||
+    process.env.OMP_SESSIONS_ROOT ||
+    path.join(home, ".omp", "agent", "sessions");
+
   const approvalModeRaw = overrides?.defaultApprovalMode || process.env.OMP_AUTO_APPROVE || "yolo";
   if (!APPROVAL_MODES.has(approvalModeRaw)) {
     throw new Error("OMP_AUTO_APPROVE must be one of: yolo, write, always-ask.");
   }
   const approvalMode = approvalModeRaw as "yolo" | "write" | "always-ask";
 
-  const thinkingLevel = overrides?.defaultThinkingLevel || process.env.OMP_THINKING_LEVEL || "low";
+  const thinkingLevel = overrides?.defaultThinkingLevel || process.env.OMP_THINKING_LEVEL || "auto";
   if (!THINKING_LEVELS.has(thinkingLevel)) {
     throw new Error("OMP_THINKING_LEVEL is invalid.");
   }
@@ -116,7 +140,13 @@ export function loadConfig(overrides?: Partial<BotConfig>): BotConfig {
     defaultThinkingLevel: thinkingLevel,
     workspaceRoot,
     sessionRoot,
-    systemPrompt: overrides?.systemPrompt ?? (process.env.BOT_SYSTEM_PROMPT || DEFAULT_TELEGRAM_SYSTEM_PROMPT),
+    ompSessionsRoot,
+    systemPrompt:
+      overrides?.systemPrompt ??
+      (process.env.BOT_SYSTEM_PROMPT ||
+        (process.env.ENABLE_PREMIUM_EMOJI === "true"
+          ? DEFAULT_TELEGRAM_SYSTEM_PROMPT
+          : DEFAULT_TELEGRAM_SYSTEM_PROMPT_STANDARD)),
     enableStreaming: overrides?.enableStreaming ?? (process.env.ENABLE_STREAMING !== "false"),
     streamDebounceMs: parseBoundedInteger(
       "STREAM_DEBOUNCE_MS",
@@ -127,7 +157,10 @@ export function loadConfig(overrides?: Partial<BotConfig>): BotConfig {
     ),
     enableReactions: overrides?.enableReactions ?? (process.env.ENABLE_REACTIONS !== "false"),
     enableStickers: overrides?.enableStickers ?? (process.env.ENABLE_STICKERS !== "false"),
-    enablePremiumEmoji: overrides?.enablePremiumEmoji ?? (process.env.ENABLE_PREMIUM_EMOJI !== "false"),
+    enablePremiumEmoji: overrides?.enablePremiumEmoji ?? (process.env.ENABLE_PREMIUM_EMOJI === "true"),
+    enableDrafts: overrides?.enableDrafts ?? (process.env.ENABLE_DRAFTS !== "false"),
+    enableRichMessages: overrides?.enableRichMessages ?? (process.env.ENABLE_RICH_MESSAGES !== "false"),
+    enablePrivateTopics: overrides?.enablePrivateTopics ?? (process.env.ENABLE_PRIVATE_TOPICS === "true"),
     maxInputChars: parseBoundedInteger(
       "MAX_INPUT_CHARS",
       overrides?.maxInputChars ?? process.env.MAX_INPUT_CHARS,

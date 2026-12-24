@@ -91,6 +91,8 @@ export interface TelegramMessage {
   reply_to_message?: TelegramMessage;
   text?: string;
   entities?: TelegramMessageEntity[];
+  ephemeral_message_id?: number;
+  receiver_user?: TelegramUser;
   caption?: string;
   caption_entities?: TelegramMessageEntity[];
   photo?: TelegramPhotoSize[];
@@ -104,10 +106,49 @@ export interface TelegramInlineKeyboardButton {
   text: string;
   url?: string;
   callback_data?: string;
+  style?: "primary" | "success" | "danger";
+  disabled?: Record<string, never>;
 }
 
 export interface TelegramInlineKeyboardMarkup {
   inline_keyboard: TelegramInlineKeyboardButton[][];
+}
+
+export interface TelegramKeyboardButton {
+  text: string;
+  style?: "primary" | "success" | "danger";
+}
+
+export interface TelegramReplyKeyboardMarkup {
+  keyboard: TelegramKeyboardButton[][];
+  is_persistent?: boolean;
+  resize_keyboard?: boolean;
+  one_time_keyboard?: boolean;
+  selective?: boolean;
+  input_field_placeholder?: string;
+}
+
+export interface TelegramReplyKeyboardRemove {
+  remove_keyboard: true;
+  selective?: boolean;
+}
+
+export interface TelegramForceReply {
+  force_reply: true;
+  selective?: boolean;
+  input_field_placeholder?: string;
+}
+
+export type TelegramReplyMarkup =
+  | TelegramInlineKeyboardMarkup
+  | TelegramReplyKeyboardMarkup
+  | TelegramReplyKeyboardRemove
+  | TelegramForceReply;
+
+export interface EphemeralMessageParameters {
+  receiver_user_id?: number;
+  callback_query_id?: string;
+  replace_callback_query_message?: boolean;
 }
 
 export interface TelegramCallbackQuery {
@@ -117,11 +158,18 @@ export interface TelegramCallbackQuery {
   data?: string;
 }
 
+export interface MessageGenerationStopped {
+  chat: TelegramChat;
+  message_thread_id?: number;
+  draft_id: number;
+}
+
 export interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
   edited_message?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
+  stopped_message_generation?: MessageGenerationStopped;
 }
 
 export interface TelegramFile {
@@ -264,6 +312,11 @@ export interface ChatSessionState {
   totalTokens: number;
   totalCost: number;
   isRunning: boolean;
+  lastResolvedThinkingLevel?: string;
+  lastThinkingConfigured?: string;
+  pendingForkPath?: string;
+  pendingForkCwd?: string;
+  lastPrompt?: string;
   currentProcessAbortController?: AbortController;
 }
 

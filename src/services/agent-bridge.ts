@@ -9,6 +9,18 @@ import * as path from "node:path";
 import type { BotConfig } from "../core/config";
 import type { ChatSessionState, OmpModelInfo, OmpStreamEvent } from "../core/types";
 import type { TelegramStreamConsumer } from "./streamer";
+import {
+  archiveSessionDir,
+  findLocalSession,
+  listArchivedSessions,
+  listLocalSessions,
+  makeSessionDirectoryKey,
+  readLatestThinkingLevel,
+  readSessionSummary,
+  restoreArchivedSession,
+  type ArchivedSession,
+  type SessionSummary,
+} from "./session-library";
 
 export function makeSessionKey(chatId: number, threadId?: number): string {
   return `${chatId}:${threadId ?? 0}`;
@@ -92,6 +104,26 @@ export class AgentBridge {
 
   constructor(config: BotConfig) {
     this.config = config;
+  }
+
+  private get archiveRoot(): string {
+    return path.join(this.config.sessionRoot, ".archive");
+  }
+
+  private async fileExists(target: string): Promise<boolean> {
+    try {
+      return (await fs.stat(target)).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  private async directoryExists(target: string): Promise<boolean> {
+    try {
+      return (await fs.stat(target)).isDirectory();
+    } catch {
+      return false;
+    }
   }
 
   private getOmpEnvironment(): Record<string, string | undefined> {
@@ -223,7 +255,7 @@ export class AgentBridge {
 
   async listTools(): Promise<Array<{ name: string; description: string }>> {
     const help = await this.runOmpCommand(["--help"]);
-    const block = help.split("Available Tools (default-enabled unless noted):")[1]?.split("Plugin Options:")[0] ?? "";
+    const block = help.split("Built-in Tools (names accepted by --tools):")[1]?.split("Useful Commands:")[0] ?? "";
     return block
       .split("\n")
       .map((line) => line.trim().match(/^([a-z][a-z0-9_-]+)\s+-\s+(.+)$/i))
@@ -243,7 +275,7 @@ export class AgentBridge {
       let initialization = this.sessionInitializations.get(sessionKey);
       if (!initialization) {
         initialization = (async () => {
-          const directoryKey = threadId ? `${chatId}_topic_${threadId}` : String(chatId);
+          const directoryKey = makeSessionDirectoryKey(chatId, threadId);
           const sessionDir = path.join(this.config.sessionRoot, directoryKey);
           const workspaceDir = path.join(this.config.workspaceRoot, directoryKey);
 
@@ -295,13 +327,121 @@ export class AgentBridge {
       if (session.isRunning) {
         return false;
       }
-      await fs.rm(session.sessionDir, { recursive: true, force: true });
+      // Archive the current conversation instead of deleting it so it can be
+      // restored later with /resume.
+      await archiveSessionDir(
+        session.sessionDir,
+        this.archiveRoot,
+        makeSessionDirectoryKey(chatId, threadId),
+      );
       await fs.mkdir(session.sessionDir, { recursive: true, mode: 0o700 });
       session.totalTokens = 0;
       session.totalCost = 0;
+      session.lastResolvedThinkingLevel = undefined;
+      session.lastThinkingConfigured = undefined;
+      session.pendingForkPath = undefined;
+      session.pendingForkCwd = undefined;
       return true;
     }
     return true;
+  }
+
+  async listLocalSessions(limit = 10): Promise<SessionSummary[]> {
+    return listLocalSessions(this.config.ompSessionsRoot, limit);
+  }
+
+  async findLocalSession(query: string): Promise<SessionSummary | undefined> {
+    return findLocalSession(this.config.ompSessionsRoot, query);
+  }
+
+  async listArchivedSessions(chatId: number, threadId?: number): Promise<ArchivedSession[]> {
+    return listArchivedSessions(this.archiveRoot, makeSessionDirectoryKey(chatId, threadId));
+  }
+
+  /**
+   * Copy a local OMP session into this chat's session directory and make it the
+   * active conversation. The current Telegram conversation is archived first.
+   */
+  async importLocalSession(
+    chatId: number,
+    userId: number,
+    username: string | undefined,
+    threadId: number | undefined,
+    localPath: string,
+  ): Promise<SessionSummary> {
+    const session = await this.getOrCreateSession(chatId, userId, username, threadId);
+    if (session.isRunning) {
+      throw new Error("Another agent task is already running in this chat. Send /cancel to stop it.");
+    }
+    const source = await readSessionSummary(localPath);
+    if (!source) {
+      throw new Error("Не удалось прочитать локальную сессию OMP.");
+    }
+    // Use omp's native --fork on the next prompt: it reads the local session
+    // and creates a fresh session in this chat's session dir, so the original
+    // local session tree is never modified.
+    const archivedDir = await archiveSessionDir(
+      session.sessionDir,
+      this.archiveRoot,
+      makeSessionDirectoryKey(chatId, threadId),
+    );
+    let forkSource = localPath;
+    const resolvedSessionDir = path.resolve(session.sessionDir);
+    if (
+      archivedDir &&
+      path.resolve(localPath).startsWith(`${resolvedSessionDir}${path.sep}`)
+    ) {
+      const archivedCopy = path.join(archivedDir, path.basename(localPath));
+      if (await this.fileExists(archivedCopy)) forkSource = archivedCopy;
+    }
+    session.pendingForkPath = forkSource;
+    session.pendingForkCwd = source.cwd || undefined;
+    session.totalTokens = 0;
+    session.totalCost = 0;
+    session.lastActiveAt = Date.now();
+    session.lastResolvedThinkingLevel = undefined;
+    session.lastThinkingConfigured = undefined;
+    return source;
+  }
+
+  /**
+   * Restore a previously archived Telegram conversation into this chat's
+   * session directory and make it the active conversation.
+   */
+  async resumeArchivedSession(
+    chatId: number,
+    userId: number,
+    username: string | undefined,
+    threadId: number | undefined,
+    archiveId: string,
+  ): Promise<SessionSummary> {
+    const session = await this.getOrCreateSession(chatId, userId, username, threadId);
+    if (session.isRunning) {
+      throw new Error("Another agent task is already running in this chat. Send /cancel to stop it.");
+    }
+    const directoryKey = makeSessionDirectoryKey(chatId, threadId);
+    const archived = await listArchivedSessions(this.archiveRoot, directoryKey);
+    if (!archived.some((entry) => entry.archiveId === archiveId)) {
+      throw new Error("Прошлый диалог не найден.");
+    }
+    await archiveSessionDir(session.sessionDir, this.archiveRoot, directoryKey);
+    const restored = await restoreArchivedSession(
+      this.archiveRoot,
+      directoryKey,
+      archiveId,
+      session.sessionDir,
+    );
+    if (!restored) {
+      throw new Error("Не удалось восстановить прошлый диалог.");
+    }
+    session.totalTokens = 0;
+    session.totalCost = 0;
+    session.lastActiveAt = Date.now();
+    session.lastResolvedThinkingLevel = undefined;
+    session.lastThinkingConfigured = undefined;
+    session.pendingForkPath = undefined;
+    session.pendingForkCwd = undefined;
+    return restored;
   }
 
   cancelTask(chatId: number, threadId?: number): boolean {
@@ -361,6 +501,9 @@ export class AgentBridge {
     session.isRunning = true;
     const abortController = new AbortController();
     session.currentProcessAbortController = abortController;
+    const turnStartedAt = Date.now();
+    const tokensBefore = session.totalTokens;
+    const costBefore = session.totalCost;
 
     if (session.model) {
       const model = this.modelCatalog.find((item) => item.selector === session.model);
@@ -377,6 +520,21 @@ export class AgentBridge {
 
     const ompBin = await this.resolveOmpExecutable();
 
+    // A pending fork from /import: run omp with --fork <local session> once so
+    // it creates a fresh session in this chat's session dir while only reading
+    // the original local session. Prefer the session's recorded project dir as cwd.
+    let forkPath = session.pendingForkPath;
+    const forkCwd = session.pendingForkCwd;
+    session.pendingForkPath = undefined;
+    session.pendingForkCwd = undefined;
+    if (forkPath && !(await this.fileExists(forkPath))) {
+      forkPath = undefined;
+    }
+    let effectiveCwd = session.workspaceDir;
+    if (forkPath && forkCwd && (await this.directoryExists(forkCwd))) {
+      effectiveCwd = forkCwd;
+    }
+
     const args = [
       "--mode",
       "json",
@@ -384,7 +542,7 @@ export class AgentBridge {
       "--session-dir",
       session.sessionDir,
       "--cwd",
-      session.workspaceDir,
+      effectiveCwd,
       "--approval-mode",
       session.approvalMode,
       "--thinking",
@@ -404,7 +562,11 @@ export class AgentBridge {
       args.push("--append-system-prompt", this.config.systemPrompt);
     }
 
-    args.push("--continue");
+    if (forkPath) {
+      args.push("--fork", forkPath);
+    } else {
+      args.push("--continue");
+    }
 
     let hasStreamedText = false;
     let stderrOutput = "";
@@ -422,7 +584,7 @@ export class AgentBridge {
       ].join(":");
 
       const proc = Bun.spawn([ompBin, ...args], {
-        cwd: session.workspaceDir,
+        cwd: effectiveCwd,
         env: {
           ...this.getOmpEnvironment(),
           PATH: customPath,
@@ -535,6 +697,23 @@ export class AgentBridge {
         session.isRunning = false;
         session.currentProcessAbortController = undefined;
       }
+      if (!session.lastResolvedThinkingLevel) {
+        const fallback = await readLatestThinkingLevel(session.sessionDir);
+        if (fallback) {
+          session.lastResolvedThinkingLevel = fallback.level;
+          session.lastThinkingConfigured = fallback.configured;
+        }
+      }
+      if (typeof streamer.setFooterMeta === "function") {
+        streamer.setFooterMeta({
+          durationMs: Date.now() - turnStartedAt,
+          tokens: Math.max(0, session.totalTokens - tokensBefore),
+          cost: Math.max(0, session.totalCost - costBefore),
+          model: session.model || this.config.defaultModel || undefined,
+          thinking: session.lastResolvedThinkingLevel,
+          thinkingAuto: session.lastThinkingConfigured === "auto",
+        });
+      }
       await streamer.finalize();
     }
   }
@@ -549,6 +728,16 @@ export class AgentBridge {
       case "turn_start":
         streamer.onTurnStart();
         break;
+
+      case "thinking_level_changed": {
+        const level = typeof event.thinkingLevel === "string" ? event.thinkingLevel : undefined;
+        if (level) {
+          session.lastResolvedThinkingLevel = level;
+          session.lastThinkingConfigured =
+            typeof event.configured === "string" ? event.configured : undefined;
+        }
+        break;
+      }
 
       case "tool_execution_start":
         streamer.onToolStart(
@@ -570,6 +759,16 @@ export class AgentBridge {
         const update = event.assistantMessageEvent as
           | { type: string; delta?: string; content?: string }
           | undefined;
+        if (update && update.type === "thinking_start") {
+          if (typeof streamer.onThinkingStart === "function") streamer.onThinkingStart();
+          else streamer.recordBlock?.("🧠");
+        }
+        if (update && update.type === "thinking_delta" && update.delta) {
+          streamer.onThinkingDelta?.(update.delta);
+        }
+        if (update && update.type === "thinking_end") {
+          streamer.onThinkingEnd?.();
+        }
         if (update && update.type === "text_delta" && update.delta) {
           streamer.onTextDelta(update.delta);
           producedText = true;

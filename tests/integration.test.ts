@@ -62,4 +62,47 @@ describe("Telegram Client & Config", () => {
     await expect(client.getMe()).rejects.toThrow("Bad Request");
     expect(calls).toBe(1);
   });
+
+  test("strips premium custom emoji tags unless explicitly opted in", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: { message_id: 1, date: 0, chat: { id: 1, type: "private" } },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const html = 'Hi <tg-emoji emoji-id="123">✨</tg-emoji>';
+    const standard = new TelegramClient("123456:TEST_TOKEN_FOR_MOCK_ONLY");
+    await standard.sendMessage(1, html, { parse_mode: "HTML" });
+    expect(bodies[0].text).toBe("Hi ✨");
+
+    const premium = new TelegramClient("123456:TEST_TOKEN_FOR_MOCK_ONLY", {
+      enablePremiumEmoji: true,
+    });
+    await premium.editMessageText(1, 2, html, { parse_mode: "HTML" });
+    expect(bodies[1].text).toBe(html);
+  });
+
+  test("premium emoji output is opt-in and disabled by default", () => {
+    const previous = process.env.ENABLE_PREMIUM_EMOJI;
+    delete process.env.ENABLE_PREMIUM_EMOJI;
+    try {
+      const config = loadConfig({ telegramToken: "mock-token", botOwnerId: 123456789 });
+      expect(config.enablePremiumEmoji).toBe(false);
+      expect(config.systemPrompt).not.toContain("emoji-id=");
+
+      process.env.ENABLE_PREMIUM_EMOJI = "true";
+      const enabled = loadConfig({ telegramToken: "mock-token", botOwnerId: 123456789 });
+      expect(enabled.enablePremiumEmoji).toBe(true);
+      expect(enabled.systemPrompt).toContain("emoji-id=");
+    } finally {
+      if (previous === undefined) delete process.env.ENABLE_PREMIUM_EMOJI;
+      else process.env.ENABLE_PREMIUM_EMOJI = previous;
+    }
+  });
 });

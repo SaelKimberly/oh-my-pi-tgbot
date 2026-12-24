@@ -5,22 +5,26 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
+  EphemeralMessageParameters,
   TelegramBotCommand,
   TelegramBotCommandScope,
   TelegramFile,
   TelegramInlineKeyboardMarkup,
   TelegramMessage,
   TelegramReactionType,
+  TelegramReplyMarkup,
   TelegramUpdate,
   TelegramUser,
 } from "../core/types";
+import { stripCustomEmoji } from "../services/formatter";
 
 export interface SendMessageOptions {
   message_thread_id?: number;
   parse_mode?: "HTML" | "MarkdownV2" | "Markdown";
   disable_web_page_preview?: boolean;
   reply_to_message_id?: number;
-  reply_markup?: TelegramInlineKeyboardMarkup;
+  reply_markup?: TelegramReplyMarkup;
+  ephemeral_message_parameters?: EphemeralMessageParameters;
 }
 
 export interface EditMessageOptions {
@@ -38,13 +42,26 @@ class TelegramApiError extends Error {
 export class TelegramClient {
   private readonly baseUrl: string;
   private readonly fileBaseUrl: string;
+  private readonly enablePremiumEmoji: boolean;
 
-  constructor(private readonly token: string) {
+  constructor(
+    private readonly token: string,
+    options?: { enablePremiumEmoji?: boolean },
+  ) {
     if (!token) {
       throw new Error("TelegramClient requires a non-empty bot token.");
     }
+    this.enablePremiumEmoji = options?.enablePremiumEmoji === true;
     this.baseUrl = `https://api.telegram.org/bot${token}`;
     this.fileBaseUrl = `https://api.telegram.org/file/bot${token}`;
+  }
+
+  /** Strip premium custom-emoji tags unless the bot is configured to send them. */
+  private sanitizeHtml(text: string | undefined, parseMode?: string): string | undefined {
+    if (text === undefined || this.enablePremiumEmoji || parseMode !== "HTML") {
+      return text;
+    }
+    return stripCustomEmoji(text);
   }
 
   private async wait(ms: number, signal?: AbortSignal): Promise<void> {
@@ -152,7 +169,156 @@ export class TelegramClient {
       "sendMessage",
       {
         chat_id,
-        text,
+        text: this.sanitizeHtml(text, options?.parse_mode),
+        ...options,
+      },
+      3,
+      signal,
+    );
+  }
+
+  async sendMessageDraft(
+    chat_id: number | string,
+    draft_id: number,
+    text: string,
+    options?: {
+      message_thread_id?: number;
+      parse_mode?: "HTML" | "MarkdownV2" | "Markdown";
+      can_stop?: boolean;
+      keep_on_stop?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return this.request<boolean>(
+      "sendMessageDraft",
+      {
+        chat_id,
+        draft_id,
+        text: this.sanitizeHtml(text, options?.parse_mode),
+        ...options,
+      },
+      2,
+      signal,
+    );
+  }
+
+  async sendRichMessageDraft(
+    chat_id: number | string,
+    draft_id: number,
+    rich_message: { html?: string; markdown?: string },
+    options?: {
+      message_thread_id?: number;
+      can_stop?: boolean;
+      keep_on_stop?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const sanitized = rich_message.html
+      ? { ...rich_message, html: this.sanitizeHtml(rich_message.html, "HTML") }
+      : rich_message;
+    return this.request<boolean>(
+      "sendRichMessageDraft",
+      {
+        chat_id,
+        draft_id,
+        rich_message: sanitized,
+        ...options,
+      },
+      2,
+      signal,
+    );
+  }
+
+  async sendRichMessage(
+    chat_id: number | string,
+    rich_message: { html?: string; markdown?: string },
+    options?: {
+      message_thread_id?: number;
+      reply_markup?: TelegramReplyMarkup;
+      reply_parameters?: { message_id: number };
+      ephemeral_message_parameters?: EphemeralMessageParameters;
+    },
+    signal?: AbortSignal,
+  ): Promise<TelegramMessage> {
+    const sanitized = rich_message.html
+      ? { ...rich_message, html: this.sanitizeHtml(rich_message.html, "HTML") }
+      : rich_message;
+    return this.request<TelegramMessage>(
+      "sendRichMessage",
+      {
+        chat_id,
+        rich_message: sanitized,
+        ...options,
+      },
+      2,
+      signal,
+    );
+  }
+
+  async editEphemeralMessageText(
+    chat_id: number | string,
+    receiver_user_id: number,
+    ephemeral_message_id: number,
+    text: string,
+    options?: EditMessageOptions,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return this.request<boolean>(
+      "editEphemeralMessageText",
+      {
+        chat_id,
+        receiver_user_id,
+        ephemeral_message_id,
+        text: this.sanitizeHtml(text, options?.parse_mode),
+        ...options,
+      },
+      2,
+      signal,
+    );
+  }
+
+  async deleteEphemeralMessage(
+    chat_id: number | string,
+    receiver_user_id: number,
+    ephemeral_message_id: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    try {
+      return await this.request<boolean>(
+        "deleteEphemeralMessage",
+        { chat_id, receiver_user_id, ephemeral_message_id },
+        2,
+        signal,
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async setMySettings(
+    settings: {
+      has_topics_enabled?: boolean;
+      allows_users_to_create_topics?: boolean;
+      has_topic_sidebar?: boolean;
+      can_read_all_group_messages?: boolean;
+      can_join_groups?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return this.request<boolean>("setMySettings", settings, 3, signal);
+  }
+
+  async createForumTopic(
+    chat_id: number | string,
+    name: string,
+    options?: { icon_color?: number; icon_custom_emoji_id?: string },
+    signal?: AbortSignal,
+  ): Promise<{ message_thread_id: number; name: string; icon_color?: number }> {
+    return this.request<{ message_thread_id: number; name: string; icon_color?: number }>(
+      "createForumTopic",
+      {
+        chat_id,
+        name: name.slice(0, 128),
         ...options,
       },
       3,
@@ -172,7 +338,7 @@ export class TelegramClient {
       {
         chat_id,
         message_id,
-        text,
+        text: this.sanitizeHtml(text, options?.parse_mode),
         ...options,
       },
       3,
@@ -246,7 +412,7 @@ export class TelegramClient {
       {
         chat_id,
         photo,
-        caption,
+        caption: this.sanitizeHtml(caption, options?.parse_mode),
         ...options,
       },
       3,
@@ -266,7 +432,7 @@ export class TelegramClient {
       {
         chat_id,
         document,
-        caption,
+        caption: this.sanitizeHtml(caption, options?.parse_mode),
         ...options,
       },
       3,

@@ -18,7 +18,9 @@ export class OmpTelegramBot {
   private readonly topicManager: TopicManager;
 
   constructor(private readonly config: BotConfig) {
-    this.client = new TelegramClient(config.telegramToken);
+    this.client = new TelegramClient(config.telegramToken, {
+      enablePremiumEmoji: config.enablePremiumEmoji,
+    });
     this.agentBridge = new AgentBridge(config);
     this.topicManager = new TopicManager();
     this.messageHandler = new MessageHandler(
@@ -49,8 +51,32 @@ export class OmpTelegramBot {
     await this.topicManager.load();
 
 
-    // Set Telegram native "/" command popup menu
-    await setBotCommands(this.client, this.config);
+    // Set Telegram native "/" command popup menu. This fails with "chat not found"
+    // until the owner has started a chat with the bot, so retry after the first update.
+    let commandsRegistered = await setBotCommands(this.client, this.config);
+    if (!commandsRegistered) {
+      console.warn("Command menu registration deferred until the owner starts the bot.");
+    }
+
+    // Optional: enable forum-topic mode + sidebar in the private chat with the bot
+    if (this.config.enablePrivateTopics) {
+      try {
+        await this.client.setMySettings(
+          {
+            has_topics_enabled: true,
+            allows_users_to_create_topics: true,
+            has_topic_sidebar: true,
+          },
+          this.abortController.signal,
+        );
+        console.log("🧵 Private-chat topics + sidebar enabled via setMySettings");
+      } catch (err) {
+        console.error(
+          "Failed to enable private-chat topics:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
 
     let offset = 0;
 
@@ -61,10 +87,14 @@ export class OmpTelegramBot {
             offset,
             limit: 100,
             timeout: 25,
-            allowed_updates: ["message", "callback_query"],
+            allowed_updates: ["message", "callback_query", "stopped_message_generation"],
           },
           this.abortController.signal,
         );
+
+        if (!commandsRegistered && updates.length > 0) {
+          commandsRegistered = await setBotCommands(this.client, this.config);
+        }
 
         for (const update of updates) {
           offset = Math.max(offset, update.update_id + 1);
@@ -77,6 +107,16 @@ export class OmpTelegramBot {
             void this.messageHandler.handleCallbackQuery(update.callback_query).catch((err) => {
               console.error("Callback handler error:", err instanceof Error ? err.message : String(err));
             });
+          } else if (update.stopped_message_generation) {
+            const stopped = update.stopped_message_generation;
+            const cancelled =
+              this.agentBridge.cancelTask(stopped.chat.id, stopped.message_thread_id) ||
+              this.agentBridge.cancelTask(stopped.chat.id);
+            if (cancelled) {
+              console.log(
+                `⏹ Generation stopped by user (chat=${stopped.chat.id}, draft=${stopped.draft_id})`,
+              );
+            }
           }
         }
       } catch (err: unknown) {

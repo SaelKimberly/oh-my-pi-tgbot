@@ -12,10 +12,13 @@ export {
   escapeHtml,
   extractReactions,
   extractStickers,
+  mdToRichHtml,
   mdToTelegramHtml,
   splitTelegramText,
+  stripCustomEmoji,
   stripDeliveryTags,
   stripThinkTags,
+  tgTime,
   wrapMarkdownTables,
 } from "./services/formatter";
 export { loadConfig } from "./core/config";

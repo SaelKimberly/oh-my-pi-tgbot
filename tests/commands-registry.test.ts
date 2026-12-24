@@ -7,14 +7,22 @@ describe("Owner command registry", () => {
   test("contains only implemented owner commands and aliases", () => {
     const commands = OWNER_COMMANDS.map((command) => command.command);
     expect(commands).toContain("start");
+    expect(commands).toContain("new");
     expect(commands).toContain("model");
-    expect(commands).toContain("models");
     expect(commands).toContain("thinking");
-    expect(commands).toContain("effort");
+    expect(commands).toContain("mode");
     expect(commands).toContain("status");
-    expect(commands).toContain("stats");
-    expect(commands).toContain("workspace");
     expect(commands).toContain("cancel");
+    expect(commands).toContain("import");
+    expect(commands).toContain("resume");
+    expect(commands).toContain("help");
+    // Hidden aliases stay functional but are trimmed from the command menu.
+    expect(commands).not.toContain("models");
+    expect(commands).not.toContain("effort");
+    expect(commands).not.toContain("stats");
+    expect(commands).not.toContain("tools");
+    expect(commands).not.toContain("workspace");
+    expect(commands).not.toContain("topic");
     expect(commands).not.toContain("compact");
     expect(commands).not.toContain("skills");
   });

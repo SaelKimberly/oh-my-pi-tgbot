@@ -34,7 +34,11 @@ Combining the emotional responsiveness and live streaming patterns of **Geminka 
   - Access is always restricted to the numeric `BOT_OWNER_ID`; there is no public or whitelist mode.
 
 - ⚡ **Real-Time Live Token Streaming:**
-  - Progressive message updates with intelligent debouncing (~1.2s) to prevent Telegram API `429 Too Many Requests`.
+  - Private chats: native animated drafts (`sendMessageDraft`, `can_stop`) with Telegram's own Stop button — pressing it aborts the omp process (`stopped_message_generation`); the final answer is delivered as a Rich Message (`sendRichMessage`: native tables, collapsible long code blocks, expandable quotes).
+  - Groups/topics: edit-based progress messages with a `⏹ Стоп` button and debouncing (~1.2s) to prevent Telegram API `429 Too Many Requests`.
+  - Every final reply gets a one-tap action bar: `🔁 Повторить` (re-run last prompt), `↩️ Ответить` (ForceReply input), `📊 Статус`.
+  - Minimalistic turn footer appended to the final reply (native `<footer>` rich block in private rich messages, italic line in groups): duration, per-turn tokens, cost (when non-zero), model (short name) and resolved thinking level using omp's circle glyphs — `○ off/min · ◔ low · ◑ med · ◒ high · ◕ xhigh · 🔥 max` — e.g. `⏱ 4.6s · 🎫 21.7k tok · 💵 $0.0033 · ⚡ deepseek-v4.1-flash · ◔ low (auto)`.
+  - Live block view during a turn: the latest thinking or code block is shown expanded, previous recent blocks are grouped in a collapsible note (`<details>` in rich drafts, expandable blockquote in groups), and older blocks collapse into an emoji strip on the top line (🧠 thinking, 💻 bash, 📖 read, ✏️ edit, 📝 write, 🔍 search, 🌐 web, 🤖 subagent, 📄 code block; beyond 10 markers it shows `[+N]` and the latest 10).
   - Live tool status badges during execution:
     - `⚙️ bash: [command]`
     - `📖 read: [path]`
@@ -43,6 +47,8 @@ Combining the emotional responsiveness and live streaming patterns of **Geminka 
     - `🔍 search: [query]`
     - `🌐 web_search: [query]`
     - `🤖 subagent: [task]`
+
+- 🪟 **Group-topic etiquette:** in group chats, pickers, recaps and confirmations are sent as ephemeral messages to the owner (`ephemeral_message_parameters`), paginated via `editEphemeralMessageText`, and closed via `deleteEphemeralMessage` — other members never see them.
 
 - 📁 **Per-Chat Session & Workspace Isolation:**
   - Every user / group / topic gets an isolated session directory (`~/.omp/telegram-sessions/<chat_id>`) and independent working directory (`~/.omp/telegram-workspaces/<chat_id>`).
@@ -53,7 +59,7 @@ Combining the emotional responsiveness and live streaming patterns of **Geminka 
   - Automatic suppression of internal reasoning scratchpads (`<think>...</think>`).
 
 - 💎 **Telegram Premium & Interactive Markup:**
-  - Native rendering of Telegram Premium Custom Emojis: `<tg-emoji emoji-id="...">✨</tg-emoji>`.
+  - Optional Telegram Premium custom emojis: `<tg-emoji emoji-id="...">✨</tg-emoji>` — opt-in via `ENABLE_PREMIUM_EMOJI=true` (requires the bot owner to have Telegram Premium; otherwise tags are stripped to plain emoji).
   - Message reactions: `<tg-react emoji="🔥"/>`, `<tg-react emoji="❤"/>` (automatically added to user's message).
   - Sticker dispatching: `<tg-sticker tag="celebration"/>`.
 
@@ -68,7 +74,7 @@ Combining the emotional responsiveness and live streaming patterns of **Geminka 
 ## 🚀 Quick Start
 
 ### 1. Prerequisites
-* [Bun](https://bun.sh/docs/installation) (version 1.3.14+), installed using the verified platform-specific instructions.
+* [Bun](https://bun.sh/docs/installation) (version 1.5.0+), installed using the verified platform-specific instructions.
 * [Oh My Pi (`omp`)](https://omp.sh):
   ```bash
   bun add -g @oh-my-pi/pi-coding-agent
@@ -114,17 +120,21 @@ Or run the all-in-one deploy script:
 |---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | string | *required* | Telegram Bot API Token from @BotFather |
 | `BOT_OWNER_ID` | number | *required* | The only Telegram user ID allowed to use the bot |
-| `OMP_MODEL` | string | `gemini-3.7-flash` | Default model for conversations |
+| `OMP_MODEL` | string | `gemini-3.7-flash` | Default model for conversations (e.g. `opencode-go/deepseek-v4.1-flash`) |
 | `OMP_AUTO_APPROVE` | string | `yolo` | Tool approval mode: `yolo`, `write`, `always-ask` |
-| `OMP_THINKING_LEVEL` | string | `low` | Initial effort; `/thinking` later limits choices to the selected model's capabilities |
+| `OMP_THINKING_LEVEL` | string | `auto` | Initial effort; `auto` lets omp pick the level per turn (the footer shows the resolved level); `/thinking` later limits choices to the selected model's capabilities |
 | `MAX_INPUT_CHARS` | number | `16384` | Maximum prompt/context length |
 | `MAX_ATTACHMENT_BYTES` | number | `20971520` | Maximum bytes downloaded per attachment |
 | `ENABLE_STREAMING` | boolean | `true` | Enable live progressive message editing |
 | `STREAM_DEBOUNCE_MS` | number | `1200` | Minimum throttle delay between Telegram edits (ms) |
 | `ENABLE_REACTIONS` | boolean | `true` | Enable native Telegram message reactions |
 | `ENABLE_STICKERS` | boolean | `true` | Enable sticker responses |
-| `ENABLE_PREMIUM_EMOJI` | boolean | `true` | Enable Telegram Premium custom emojis |
+| `ENABLE_PREMIUM_EMOJI` | boolean | `false` | Opt-in: send Telegram Premium custom emojis (requires the bot owner to have Telegram Premium; otherwise tags are stripped to plain emoji) |
+| `ENABLE_DRAFTS` | boolean | `true` | Stream private-chat progress as native animated drafts with a Stop button (`sendMessageDraft`) |
+| `ENABLE_RICH_MESSAGES` | boolean | `true` | Deliver private-chat final answers as Rich Messages (native tables, collapsible details) |
+| `ENABLE_PRIVATE_TOPICS` | boolean | `false` | Enable forum-topic mode + sidebar in the bot's private chat (`setMySettings`); `/new` creates a topic per dialog |
 | `BOT_SYSTEM_PROMPT` | string | *empty* | Custom system prompt or persona instructions |
+| `OMP_SESSIONS_ROOT` | string | `~/.omp/agent/sessions` | Local OMP session store scanned by `/import` |
 
 ---
 
@@ -132,8 +142,11 @@ Or run the all-in-one deploy script:
 
 - `/start` — Greeting, overview, and current agent configuration.
 - `/help` — Complete command reference and markup guide.
-- `/new`, `/clear`, `/reset` — Clear conversation history and reset context.
-- `/model`, `/models` — Read available models from the active `omp models --json` profile and switch safely.
+- `/new`, `/clear`, `/reset` — Clear conversation history and reset context (the current conversation is archived and can be restored with `/resume`).
+- `/import [id|path]` — Continue a local OMP session in this chat via omp's native `--fork` (the original local session is only read, never modified); sends a short recap. Without arguments, shows a paged inline picker of local sessions.
+- `/resume [number|id]` — Restore a previously archived Telegram conversation; sends a short recap. Without arguments, shows a paged inline picker of archived conversations (◀ Назад / Вперёд ▶ / Закрыть).
+- `/model [query]` — Paged inline model picker (8 per page, recent models first, `✓` current, disabled `page/total` indicator); `/model <substring>` filters the catalog (thousands of models) and selects directly on a unique match.
+- `/keyboard`, `/hide` — Show/hide an optional persistent quick-action reply keyboard (Новый · Диалоги · Модель · Размышления · Стоп · Статус); button labels map to the same commands.
 - `/thinking`, `/effort` — Select only effort levels advertised by the current model.
 - `/mode <yolo|write|always-ask>` — Set tool approval level.
 - `/status` — View uptime, token consumption, cost estimates, and workspace.

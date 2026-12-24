@@ -12,7 +12,10 @@ export const REACT_TAG_RE = /<tg-react\s+([^>]+)\s*\/?>/gi;
 export const CUSTOM_EMOJI_TAG_RE = /<tg-emoji\s+emoji-id="([^"]+)">([\s\S]*?)<\/tg-emoji>/gi;
 
 // Matches valid Telegram HTML tags to preserve them during escaping
-const VALID_TG_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?)>/gi;
+const VALID_TG_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?)>/gi;
+
+// Rich messages additionally support block-level tags such as <footer> and <details>.
+const VALID_RICH_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?|footer|details|summary)>/gi;
 
 // Strictly allowed Telegram reactions
 export const ALLOWED_REACTION_EMOJIS = new Set(["❤", "❤️", "👍", "🔥", "👎"]);
@@ -30,6 +33,18 @@ export function escapeHtml(text: string): string {
 /**
  * Strips reasoning / internal thinking blocks.
  */
+/**
+ * Replaces Telegram custom-emoji tags with their plain-emoji fallback text.
+ * Bots may only send custom emoji entities when the bot owner has Telegram
+ * Premium, so stripping keeps messages valid for standard accounts.
+ */
+export function stripCustomEmoji(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(CUSTOM_EMOJI_TAG_RE, "$2")
+    .replace(/<\/?tg-emoji\b[^>]*>/gi, "");
+}
+
 export function stripThinkTags(text: string): string {
   let cleaned = text.replace(THINK_BLOCK_RE, "");
   cleaned = cleaned.replace(INCOMPLETE_THINK_RE, "");
@@ -154,25 +169,86 @@ export function wrapMarkdownTables(text: string): string {
 }
 
 /**
- * Converts Markdown text into rich, Telegram-compatible HTML.
- * Ensures <blockquote> tags never contain internal leading/trailing \n and formats
- * long blockquotes (>180 chars or >=4 lines) with <blockquote expandable>.
+ * Converts Markdown pipe tables into native rich-message <table> markup, stashing
+ * the generated HTML behind placeholders so later escaping passes leave it intact.
  */
-export function mdToTelegramHtml(markdown: string): string {
+function stashMarkdownTablesAsRichHtml(text: string, tables: string[]): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!isTableRow(line) || i + 1 >= lines.length || !TABLE_SEPARATOR_RE.test(lines[i + 1])) {
+      out.push(line);
+      i++;
+      continue;
+    }
+    const headers = splitTableRow(line);
+    i += 2;
+    const rows: string[][] = [];
+    while (i < lines.length && isTableRow(lines[i]) && lines[i].trim() !== "") {
+      rows.push(splitTableRow(lines[i]));
+      i++;
+    }
+    if (rows.length === 0) {
+      out.push(line);
+      continue;
+    }
+    const html: string[] = ["<table bordered striped compact>"];
+    if (headers.length > 0) {
+      html.push(`<tr>${headers.map((cell) => `<th>${escapeHtml(cell)}</th>`).join("")}</tr>`);
+    }
+    for (const row of rows) {
+      html.push(`<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`);
+    }
+    html.push("</table>");
+    const placeholder = `\x01TB${tables.length}\x02`;
+    tables.push(html.join(""));
+    out.push(placeholder);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Wraps a <tg-time> date-time entity tag rendered in the user's local format.
+ */
+export function tgTime(unixSeconds: number, format: string, fallback: string): string {
+  return `<tg-time unix="${Math.floor(unixSeconds)}" format="${escapeHtml(format)}">${escapeHtml(fallback)}</tg-time>`;
+}
+
+/**
+ * Converts Markdown text into Telegram HTML.
+ * When `rich` is true, tables become native rich-message <table> markup and long
+ * code blocks are wrapped into collapsible <details> sections.
+ */
+function convertMarkdown(markdown: string, rich: boolean): string {
   if (!markdown) return "";
 
   // 1. Strip thinking tags
   let text = stripThinkTags(markdown);
 
-  // 2. Transform tables to cards
-  text = wrapMarkdownTables(text);
+  // 2. Transform tables: native rich tables, or mobile cards for standard HTML
+  const richTables: string[] = [];
+  if (rich) {
+    text = stashMarkdownTablesAsRichHtml(text, richTables);
+  } else {
+    text = wrapMarkdownTables(text);
+  }
 
   // 3. Temporarily stash fenced code blocks
   const codeBlocks: string[] = [];
   text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const langAttr = lang ? ` class="language-${escapeHtml(lang)}"` : "";
     const placeholder = `\x01CB${codeBlocks.length}\x02`;
-    codeBlocks.push(`<pre><code${langAttr}>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
+    const rawCode = String(code).replace(/\n$/, "");
+    const pre = `<pre><code${langAttr}>${escapeHtml(rawCode)}</code></pre>`;
+    if (rich && rawCode.split("\n").length > 12) {
+      codeBlocks.push(
+        `<details><summary>📄 Код (${rawCode.split("\n").length} строк)</summary>${pre}</details>`,
+      );
+    } else {
+      codeBlocks.push(pre);
+    }
     return placeholder;
   });
 
@@ -194,7 +270,7 @@ export function mdToTelegramHtml(markdown: string): string {
 
   // 6. Temporarily stash existing valid Telegram HTML tags
   const validHtmlTags: string[] = [];
-  text = text.replace(VALID_TG_TAG_RE, (tag) => {
+  text = text.replace(rich ? VALID_RICH_TAG_RE : VALID_TG_TAG_RE, (tag) => {
     const placeholder = `\x01TG${validHtmlTags.length}\x02`;
     validHtmlTags.push(tag);
     return placeholder;
@@ -249,7 +325,29 @@ export function mdToTelegramHtml(markdown: string): string {
     text = text.replace(`\x01CB${i}\x02`, codeBlocks[i]);
   }
 
+  // 18. Restore rich tables
+  for (let i = 0; i < richTables.length; i++) {
+    text = text.replace(`\x01TB${i}\x02`, richTables[i]);
+  }
+
   return text.trim();
+}
+
+/**
+ * Converts Markdown text into rich, Telegram-compatible HTML.
+ * Ensures <blockquote> tags never contain internal leading/trailing \n and formats
+ * long blockquotes (>180 chars or >=4 lines) with <blockquote expandable>.
+ */
+export function mdToTelegramHtml(markdown: string): string {
+  return convertMarkdown(markdown, false);
+}
+
+/**
+ * Converts Markdown text into Telegram rich-message HTML for sendRichMessage:
+ * native tables, collapsible long code blocks, headings lists and expandable quotes.
+ */
+export function mdToRichHtml(markdown: string): string {
+  return convertMarkdown(markdown, true);
 }
 
 /**

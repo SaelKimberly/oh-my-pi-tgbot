@@ -54,6 +54,46 @@ describe("AgentBridge session isolation", () => {
     expect(await bridge.resetSession(123)).toBe(false);
   });
 
+  test("parses omp 19 built-in tools help", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
+    temporaryRoots.push(root);
+    const executable = path.join(root, "fake-omp.sh");
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env bash
+cat <<'EOF'
+Built-in Tools (names accepted by --tools):
+  # Enabled by default
+  read          - Read files, directories, URLs
+  bash          - Execute shell commands
+
+  # Optional (off by default; enable in settings)
+  ast_grep      - Search code with AST patterns
+
+Useful Commands:
+  omp agents unpack - Export bundled subagents
+EOF
+`,
+      { mode: 0o700 },
+    );
+
+    const bridge = new AgentBridge(
+      loadConfig({
+        telegramToken: "mock-token",
+        botOwnerId: 123,
+        ompExecutable: executable,
+        workspaceRoot: path.join(root, "workspaces"),
+        sessionRoot: path.join(root, "sessions"),
+      }),
+    );
+
+    expect(await bridge.listTools()).toEqual([
+      { name: "read", description: "Read files, directories, URLs" },
+      { name: "bash", description: "Execute shell commands" },
+      { name: "ast_grep", description: "Search code with AST patterns" },
+    ]);
+  });
+
   test("passes prompts over stdin and strips Telegram credentials from the OMP child", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
     temporaryRoots.push(root);
@@ -104,6 +144,7 @@ printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_d
         onToolStart: () => undefined,
         onToolEnd: () => undefined,
         onTextDelta: () => undefined,
+        prependText: () => undefined,
         finalize: async () => undefined,
       } as unknown as TelegramStreamConsumer;
       const prompt = "private prompt sent through stdin";
@@ -126,5 +167,208 @@ printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_d
       delete process.env.OMP_TEST_MODELS_FILE;
       delete process.env.UNRELATED_TEST_SECRET;
     }
+  });
+
+  test("reports the resolved auto thinking level in the footer, not in the body", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
+    temporaryRoots.push(root);
+    const executable = path.join(root, "fake-omp.sh");
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env bash
+set -eu
+if [ "\${1:-}" = "models" ]; then
+  printf '%s\\n' '{"models":[{"provider":"test","id":"model","selector":"test/model","name":"Test Model","reasoning":true,"thinking":["low","high"],"input":["text"]}]}'
+  exit 0
+fi
+cat > /dev/null
+printf '%s\\n' '{"type":"thinking_level_changed","thinkingLevel":"high","configured":"auto","resolved":"high"}'
+printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}'
+`,
+      { mode: 0o700 },
+    );
+
+    const bridge = new AgentBridge(
+      loadConfig({
+        telegramToken: "mock-token",
+        botOwnerId: 123,
+        defaultModel: "test/model",
+        defaultThinkingLevel: "auto",
+        systemPrompt: "",
+        ompExecutable: executable,
+        workspaceRoot: path.join(root, "workspaces"),
+        sessionRoot: path.join(root, "sessions"),
+      }),
+    );
+    const prepends: string[] = [];
+    const footers: Array<Record<string, unknown>> = [];
+    const streamer = {
+      start: async () => undefined,
+      onTurnStart: () => undefined,
+      onToolStart: () => undefined,
+      onToolEnd: () => undefined,
+      onTextDelta: () => undefined,
+      recordBlock: () => undefined,
+      onThinkingStart: () => undefined,
+      onThinkingDelta: () => undefined,
+      onThinkingEnd: () => undefined,
+      prependText: (prefix: string) => {
+        prepends.push(prefix);
+      },
+      setFooterMeta: (meta: Record<string, unknown>) => {
+        footers.push(meta);
+      },
+      finalize: async () => undefined,
+    } as unknown as TelegramStreamConsumer;
+
+    await bridge.initializeModelCatalog();
+    await bridge.executePrompt(123, 123, "owner", "first", streamer);
+    expect(prepends).toEqual([]);
+    expect(footers[0].thinking).toBe("high");
+    expect(footers[0].thinkingAuto).toBe(true);
+
+    await bridge.executePrompt(123, 123, "owner", "second", streamer);
+    expect(prepends).toEqual([]);
+    expect(footers).toHaveLength(2);
+  });
+
+  test("forks an imported local session via --fork on the first prompt, then continues", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
+    temporaryRoots.push(root);
+    const projectDir = path.join(root, "project");
+    await fs.mkdir(projectDir, { recursive: true });
+    const localRoot = path.join(root, "local-sessions");
+    const localFile = path.join(localRoot, "-oss-project", "2026-12-24T09-38-21-938Z_fork111.jsonl");
+    await fs.mkdir(path.dirname(localFile), { recursive: true });
+    const sourceContent = [
+      JSON.stringify({ type: "session", version: 3, id: "fork111", timestamp: "2026-12-24T09:38:21.938Z", cwd: projectDir }),
+      JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: [{ type: "text", text: "hi" }] } }),
+      "",
+    ].join("\n");
+    await fs.writeFile(localFile, sourceContent, "utf-8");
+
+    const executable = path.join(root, "fake-omp.sh");
+    const argsFile = path.join(root, "args.txt");
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env bash
+set -eu
+if [ "\${1:-}" = "models" ]; then
+  printf '%s\\n' '{"models":[{"provider":"test","id":"model","selector":"test/model","name":"Test Model","reasoning":true,"thinking":["low","high"],"input":["text"]}]}'
+  exit 0
+fi
+cat > /dev/null
+printf '%s\\n' "$@" > "\${OMP_TEST_ARGS_FILE}"
+printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}'
+`,
+      { mode: 0o700 },
+    );
+
+    process.env.OMP_TEST_ARGS_FILE = argsFile;
+    try {
+      const bridge = new AgentBridge(
+        loadConfig({
+          telegramToken: "mock-token",
+          botOwnerId: 123,
+          defaultModel: "test/model",
+          defaultThinkingLevel: "auto",
+          systemPrompt: "",
+          ompExecutable: executable,
+          workspaceRoot: path.join(root, "workspaces"),
+          sessionRoot: path.join(root, "sessions"),
+          ompSessionsRoot: localRoot,
+        }),
+      );
+      const streamer = {
+        start: async () => undefined,
+        onTurnStart: () => undefined,
+        onToolStart: () => undefined,
+        onToolEnd: () => undefined,
+        onTextDelta: () => undefined,
+        prependText: () => undefined,
+        finalize: async () => undefined,
+      } as unknown as TelegramStreamConsumer;
+
+      await bridge.initializeModelCatalog();
+      await bridge.importLocalSession(123, 123, "owner", undefined, localFile);
+      await bridge.executePrompt(123, 123, "owner", "first", streamer);
+
+      const firstArgs = (await fs.readFile(argsFile, "utf-8")).trim().split("\n");
+      expect(firstArgs).toContain("--fork");
+      expect(firstArgs[firstArgs.indexOf("--fork") + 1]).toBe(localFile);
+      expect(firstArgs).not.toContain("--continue");
+      expect(firstArgs[firstArgs.indexOf("--cwd") + 1]).toBe(projectDir);
+      // The original local session is untouched.
+      expect(await fs.readFile(localFile, "utf-8")).toBe(sourceContent);
+
+      await bridge.executePrompt(123, 123, "owner", "second", streamer);
+      const secondArgs = (await fs.readFile(argsFile, "utf-8")).trim().split("\n");
+      expect(secondArgs).toContain("--continue");
+      expect(secondArgs).not.toContain("--fork");
+    } finally {
+      delete process.env.OMP_TEST_ARGS_FILE;
+    }
+  });
+
+  test("reports turn footer metadata (tokens, model, thinking, duration)", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
+    temporaryRoots.push(root);
+    const executable = path.join(root, "fake-omp.sh");
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env bash
+set -eu
+if [ "\${1:-}" = "models" ]; then
+  printf '%s\\n' '{"models":[{"provider":"test","id":"model","selector":"test/model","name":"Test Model","reasoning":true,"thinking":["low","high"],"input":["text"]}]}'
+  exit 0
+fi
+cat > /dev/null
+printf '%s\\n' '{"type":"thinking_level_changed","thinkingLevel":"low","configured":"auto","resolved":"low"}'
+printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}'
+printf '%s\\n' '{"type":"turn_end","message":{"role":"assistant","usage":{"totalTokens":1234,"cost":{"total":0.0012}}}}'
+`,
+      { mode: 0o700 },
+    );
+
+    const bridge = new AgentBridge(
+      loadConfig({
+        telegramToken: "mock-token",
+        botOwnerId: 123,
+        defaultModel: "test/model",
+        defaultThinkingLevel: "auto",
+        systemPrompt: "",
+        ompExecutable: executable,
+        workspaceRoot: path.join(root, "workspaces"),
+        sessionRoot: path.join(root, "sessions"),
+      }),
+    );
+    let footer: Record<string, unknown> | undefined;
+    const streamer = {
+      start: async () => undefined,
+      onTurnStart: () => undefined,
+      onToolStart: () => undefined,
+      onToolEnd: () => undefined,
+      onTextDelta: () => undefined,
+      prependText: () => undefined,
+      recordBlock: () => undefined,
+      onThinkingStart: () => undefined,
+      onThinkingDelta: () => undefined,
+      onThinkingEnd: () => undefined,
+      setFooterMeta: (meta: Record<string, unknown>) => {
+        footer = meta;
+      },
+      finalize: async () => undefined,
+    } as unknown as TelegramStreamConsumer;
+
+    await bridge.initializeModelCatalog();
+    await bridge.executePrompt(123, 123, "owner", "hello", streamer);
+
+    expect(footer).toBeDefined();
+    expect(footer?.tokens).toBe(1234);
+    expect(footer?.cost).toBeCloseTo(0.0012, 5);
+    expect(footer?.model).toBe("test/model");
+    expect(footer?.thinking).toBe("low");
+    expect(footer?.thinkingAuto).toBe(true);
+    expect(Number(footer?.durationMs)).toBeGreaterThanOrEqual(0);
   });
 });

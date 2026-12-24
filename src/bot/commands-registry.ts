@@ -9,22 +9,18 @@ import type { TelegramClient } from "./telegram-client";
 
 export const OWNER_COMMANDS: TelegramBotCommand[] = [
   { command: "start", description: "🚀 Главное меню и статус" },
-  { command: "new", description: "🧹 Сбросить контекст диалога" },
+  { command: "new", description: "🧹 Новый диалог (текущий в архив)" },
+  { command: "resume", description: "🕘 Вернуться к прошлому диалогу" },
+  { command: "import", description: "📥 Продолжить локальную сессию OMP" },
   { command: "model", description: "🎯 Сменить модель LLM" },
-  { command: "models", description: "📋 Модели текущего OMP-профиля" },
-  { command: "mode", description: "🛡 Режим аппрува инструментов" },
   { command: "thinking", description: "🧠 Уровень размышлений (thinking)" },
-  { command: "effort", description: "⚡ Effort выбранной модели" },
+  { command: "mode", description: "🛡 Режим аппрува инструментов" },
   { command: "status", description: "📊 Статус сессии и расход токенов" },
-  { command: "tools", description: "🛠 Список инструментов агента" },
-  { command: "topic", description: "🧵 Управление топиками супергрупп" },
   { command: "cancel", description: "🛑 Прервать текущую задачу" },
   { command: "help", description: "📖 Полное руководство и команды" },
-  { command: "workspace", description: "📁 Воркспейс и файлы чата" },
-  { command: "stats", description: "📈 Расширенная аналитика" },
 ];
 
-export async function setBotCommands(client: TelegramClient, config: BotConfig): Promise<void> {
+export async function setBotCommands(client: TelegramClient, config: BotConfig): Promise<boolean> {
   try {
     // Remove public command discovery, then publish commands only in the owner's private chat.
     await client.deleteMyCommands({ type: "default" });
@@ -38,8 +34,10 @@ export async function setBotCommands(client: TelegramClient, config: BotConfig):
     console.log(`✨ Registered owner-only command menu for ID: ${config.botOwnerId}`);
 
     console.log("✅ Telegram command menu successfully configured.");
+    return true;
   } catch (err) {
     console.error("Failed to register Telegram bot commands:", err);
+    return false;
   }
 }
 
