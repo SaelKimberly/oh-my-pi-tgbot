@@ -1,4 +1,4 @@
-FROM oven/bun:1.3.14-debian
+FROM oven/bun:1.5.0-debian
 
 ENV BUN_INSTALL=/usr/local
 
@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install OMP agent CLI globally
-RUN bun add -g @oh-my-pi/pi-coding-agent@18.0.6
+RUN bun add -g @oh-my-pi/pi-coding-agent@19.8.14
 
 # Copy package configurations
 COPY package.json bun.lock tsconfig.json ./
