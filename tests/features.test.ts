@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { MessageHandler } from "../src/bot/handlers";
 import { loadConfig } from "../src/core/config";
 import type { TelegramClient } from "../src/bot/telegram-client";
@@ -24,6 +25,8 @@ function makeHandler(overrides?: {
   models?: OmpModelInfo[];
   config?: ReturnType<typeof loadConfig>;
   archived?: Array<{ archiveId: string; summary: Record<string, unknown> }>;
+  projects?: Array<{ cwd: string; name: string; lastUsed: Date; sessionCount: number }>;
+  promptOutput?: string;
   failCreateTopic?: boolean;
 }) {
   const sent: Array<{ chatId: number; text: string; options?: Record<string, unknown> }> = [];
@@ -72,6 +75,12 @@ function makeHandler(overrides?: {
       return true;
     },
     sendChatAction: async () => true,
+    setMessageReaction: async () => true,
+    sendSticker: async () => ({ message_id: 1, date: 0, chat: { id: ownerId, type: "private" } }),
+    sendMessageDraft: async () => true,
+    sendRichMessage: async () => {
+      throw new Error("rich messages unavailable in test");
+    },
   } as unknown as TelegramClient;
 
   const session: Record<string, unknown> = {
@@ -88,13 +97,14 @@ function makeHandler(overrides?: {
     totalTokens: 0,
     totalCost: 0,
     isRunning: false,
-    lastPrompt: undefined,
   };
 
   const bridge = {
     listModels: async () => overrides?.models ?? makeModels(20),
     listArchivedSessions: async () => overrides?.archived ?? [],
     listLocalSessions: async () => [],
+    listProjects: async () => overrides?.projects ?? [],
+    listProjectSessions: async () => [],
     getOrCreateSession: async () => session,
     resetSession: async () => {
       calls.push("resetSession");
@@ -105,8 +115,23 @@ function makeHandler(overrides?: {
       session.model = selector;
     },
     setThinkingLevel: () => undefined,
-    executePrompt: async (_chatId: number, _userId: number, _username: unknown, prompt: string) => {
+    executePrompt: async (
+      _chatId: number,
+      _userId: number,
+      _username: unknown,
+      prompt: string,
+      streamerArg?: {
+        start?: () => Promise<void>;
+        onTextDelta?: (delta: string) => void;
+        finalize?: () => Promise<void>;
+      },
+    ) => {
       lastPromptCall = { chatId: ownerId, prompt };
+      if (overrides?.promptOutput && streamerArg) {
+        await streamerArg.start?.();
+        streamerArg.onTextDelta?.(overrides.promptOutput);
+        await streamerArg.finalize?.();
+      }
     },
     importLocalSession: async () => ({
       path: "/tmp/local.jsonl",
@@ -176,16 +201,20 @@ describe("Model picker (paged + search)", () => {
 
     expect(sent).toHaveLength(1);
     expect(sent[0].text).toContain("Найдено: <b>20</b>");
+    expect(sent[0].text).toContain("1. ✓ <b>Model 0</b>");
+    expect(sent[0].text).toContain("6. 🧠 <b>DeepSeek V4.1 Flash</b>");
     const markup = sent[0].options?.reply_markup as {
       inline_keyboard: Array<Array<{ text: string; callback_data?: string; disabled?: unknown }>>;
     };
-    // 8 model buttons + nav row + close row
-    expect(markup.inline_keyboard).toHaveLength(10);
-    const modelButtons = markup.inline_keyboard.slice(0, 8);
-    expect(modelButtons.every((row) => row[0].callback_data?.startsWith("model:"))).toBe(true);
-    const nav = markup.inline_keyboard[8];
+    // number buttons row (1..8) + nav row + close row
+    expect(markup.inline_keyboard).toHaveLength(3);
+    const numberButtons = markup.inline_keyboard[0];
+    expect(numberButtons.map((button) => button.text)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(numberButtons.every((button) => button.callback_data?.startsWith("model:"))).toBe(true);
+    const nav = markup.inline_keyboard[1];
     expect(nav[0]).toMatchObject({ text: "1/3", disabled: {} });
     expect(nav[1].callback_data).toBe("mpg:all:1");
+    expect(markup.inline_keyboard[2][0].callback_data).toBe("pg:close");
   });
 
   test("/model <query> filters and selects a single match", async () => {
@@ -214,12 +243,15 @@ describe("Model picker (paged + search)", () => {
 
     expect(edits).toHaveLength(1);
     expect(edits[0].text).toContain("Найдено: <b>20</b>");
+    expect(edits[0].text).toContain("Страница 3/3");
+    expect(edits[0].text).toContain("1. 🧠 <b>Model 16</b>");
     const markup = edits[0].options?.reply_markup as {
       inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
     };
-    // Last page: 4 remaining models + nav + close
-    expect(markup.inline_keyboard).toHaveLength(6);
-    const nav = markup.inline_keyboard[4];
+    // 4 remaining models as number buttons + nav row + close row
+    expect(markup.inline_keyboard).toHaveLength(3);
+    expect(markup.inline_keyboard[0].map((button) => button.text)).toEqual(["1", "2", "3", "4"]);
+    const nav = markup.inline_keyboard[1];
     expect(nav[0].callback_data).toBe("mpg:all:1");
     expect(nav[1].text).toBe("3/3");
   });
@@ -242,8 +274,8 @@ describe("Quick action reply keyboard", () => {
 
     const pressed = makeHandler();
     await pressed.handler.handleMessage(ownerMessage("🆕 Новый"));
-    expect(pressed.calls).toContain("resetSession");
-    expect(pressed.sent[0].text).toContain("Контекст");
+    expect(pressed.sent[0].text).toContain("выберите проект");
+    expect(pressed.calls).not.toContain("resetSession");
   });
 
   test("/hide removes the reply keyboard", async () => {
@@ -253,34 +285,13 @@ describe("Quick action reply keyboard", () => {
   });
 });
 
-describe("Reply action bar and callbacks", () => {
-  test("agent prompt attaches retry/reply/status buttons to the final reply", async () => {
+describe("Prompt execution", () => {
+  test("agent prompt forwards the user text to the agent", async () => {
     const { handler, lastPrompt, session } = makeHandler();
     await handler.handleMessage(ownerMessage("do work"));
 
     expect(lastPrompt()).toEqual({ chatId: ownerId, prompt: "do work" });
-    expect(session.lastPrompt).toBe("do work");
-  });
-
-  test("reply_prompt opens a ForceReply input prompt", async () => {
-    const { handler, sent } = makeHandler();
-    await handler.handleCallbackQuery(callbackQuery("reply_prompt"));
-
-    expect(sent).toHaveLength(1);
-    expect(sent[0].options?.reply_markup).toEqual({
-      force_reply: true,
-      selective: true,
-      input_field_placeholder: "Уточнение…",
-    });
-  });
-
-  test("retry re-runs the last prompt through the agent", async () => {
-    const { handler, session, lastPrompt, sent } = makeHandler();
-    session.lastPrompt = "repeat this";
-    await handler.handleCallbackQuery(callbackQuery("retry"));
-
-    expect(lastPrompt()).toEqual({ chatId: ownerId, prompt: "repeat this" });
-    expect(sent).toHaveLength(0);
+    expect(session.isRunning).toBe(false);
   });
 });
 
@@ -316,7 +327,8 @@ describe("Ephemeral group notices", () => {
         messageCount: index,
       },
     }));
-    const { handler, sent, ephemeralEdits, ephemeralDeletes } = makeHandler({ archived });
+    const { handler, sent, ephemeralEdits, ephemeralDeletes, session } = makeHandler({ archived });
+    session.projectCwd = "/home/user/oss/demo";
 
     // /resume typed in a group topic -> ephemeral picker to the owner
     await handler.handleMessage(ownerMessage("/resume", -100500, 42));
@@ -331,6 +343,7 @@ describe("Ephemeral group notices", () => {
     expect(ephemeralEdits).toHaveLength(1);
     expect(ephemeralEdits[0]).toMatchObject({ chatId: -100500, receiverId: ownerId, ephemeralId: 88 });
     expect(ephemeralEdits[0].text).toContain("Страница 2/2");
+    expect(ephemeralEdits[0].text).toContain("1. 🗄");
 
     // close callback deletes the ephemeral message
     const closeQuery = callbackQuery("pg:close", -100500, 42);
@@ -341,33 +354,252 @@ describe("Ephemeral group notices", () => {
 });
 
 describe("Private-chat topics", () => {
-  test("/new falls back to the standard confirmation when topic creation fails", async () => {
+  test("topic creation failure falls back to a same-thread dialog", async () => {
     const config = loadConfig({
       telegramToken: "mock",
       botOwnerId: ownerId,
       enablePrivateTopics: true,
     });
-    const { handler, sent } = makeHandler({ config, failCreateTopic: true });
+    const { handler, sent, calls, session } = makeHandler({ config, failCreateTopic: true });
 
     await handler.handleMessage(ownerMessage("/new"));
+    expect(sent[0].text).toContain("выберите проект");
 
-    expect(sent[0].text).toContain("Контекст сессии очищен");
-    expect(sent[0].text).not.toContain("Создан новый диалог");
+    await handler.handleCallbackQuery(callbackQuery("proj:detached"));
+    expect(calls).toContain("resetSession");
+    const confirmation = sent[sent.length - 1];
+    expect(confirmation.text).toContain("Новый диалог.");
+    expect(confirmation.options?.message_thread_id).toBeUndefined();
+    expect(confirmation.text).toContain("/tmp/omp-tg-");
+    await fs.rm(String(session.projectCwd), { recursive: true, force: true });
   });
 
-  test("/new creates a new topic and posts inside it when enabled", async () => {
+  test("selecting a project creates a new topic and posts inside it when enabled", async () => {
     const config = loadConfig({
       telegramToken: "mock",
       botOwnerId: ownerId,
       enablePrivateTopics: true,
     });
-    const { handler, sent, calls, edits } = makeHandler({ config });
+    const { handler, sent, calls, session } = makeHandler({ config });
 
     await handler.handleMessage(ownerMessage("/new"));
+    await handler.handleCallbackQuery(callbackQuery("proj:detached"));
 
     expect(calls.some((entry) => entry.startsWith("createForumTopic:"))).toBe(true);
     const topicMessage = sent.find((entry) => entry.options?.message_thread_id === 77);
-    expect(topicMessage?.text).toContain("Диалог");
-    expect(edits).toHaveLength(0);
+    expect(topicMessage?.text).toContain("Новый диалог");
+    expect(topicMessage?.text).toContain("/tmp/omp-tg-");
+    expect(sent.some((entry) => entry.text.includes("Новый диалог создан"))).toBe(true);
+    await fs.rm(String(session.projectCwd), { recursive: true, force: true });
+  });
+});
+
+describe("Project picker (/new)", () => {
+  const projects = [
+    { cwd: "/home/user/oss/demo", name: "demo", lastUsed: new Date("2026-12-24T10:00:00Z"), sessionCount: 3 },
+    { cwd: "/home/user/oss/corr-svc", name: "corr-svc", lastUsed: new Date("2026-12-23T09:00:00Z"), sessionCount: 7 },
+  ];
+
+  const rowsOf = (options: Record<string, unknown> | undefined) =>
+    (options?.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> })
+      .inline_keyboard;
+
+  test("/new lists recent projects first plus a Detached option", async () => {
+    const { handler, sent } = makeHandler({ projects });
+
+    await handler.handleMessage(ownerMessage("/new"));
+
+    expect(sent[0].text).toContain("выберите проект");
+    expect(sent[0].text).toContain("Detached");
+    expect(sent[0].text).toContain("1. 📁 <b>demo</b>");
+    expect(sent[0].text).toContain("2. 📁 <b>corr-svc</b>");
+    expect(sent[0].text).toContain("/home/user/oss/demo");
+    const rows = rowsOf(sent[0].options);
+    // number buttons row + detached row + close row
+    expect(rows).toHaveLength(3);
+    expect(rows[0].map((button) => button.text)).toEqual(["1", "2"]);
+    expect(rows[0][0].callback_data?.startsWith("proj:")).toBe(true);
+    expect(rows[1][0].callback_data).toBe("proj:detached");
+    expect(rows[2][0].callback_data).toBe("pg:close");
+  });
+
+  test("selecting a project resets the session and stores projectCwd", async () => {
+    const { handler, sent, edits, calls, session } = makeHandler({ projects });
+
+    await handler.handleMessage(ownerMessage("/new"));
+    const projectKey = rowsOf(sent[0].options)[0][0].callback_data!;
+    await handler.handleCallbackQuery(callbackQuery(projectKey));
+
+    expect(calls).toContain("resetSession");
+    expect(session.projectCwd).toBe("/home/user/oss/demo");
+    const confirmation = sent[sent.length - 1];
+    expect(confirmation.text).toContain("Новый диалог.");
+    expect(confirmation.text).toContain("/home/user/oss/demo");
+    expect(edits[edits.length - 1].text).toContain("Проект выбран");
+  });
+
+  test("selecting Detached creates a temp folder under /tmp", async () => {
+    const { handler, sent, session } = makeHandler({ projects });
+
+    await handler.handleMessage(ownerMessage("/new"));
+    await handler.handleCallbackQuery(callbackQuery("proj:detached"));
+
+    const dir = String(session.projectCwd);
+    expect(dir.startsWith("/tmp/omp-tg-")).toBe(true);
+    const stat = await fs.stat(dir);
+    expect(stat.isDirectory()).toBe(true);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  test("paginates projects when there are more than a page", async () => {
+    const many = Array.from({ length: 12 }, (_, index) => ({
+      cwd: `/home/user/oss/proj-${index}`,
+      name: `proj-${index}`,
+      lastUsed: new Date("2026-12-24T10:00:00Z"),
+      sessionCount: index + 1,
+    }));
+    const { handler, sent, edits } = makeHandler({ projects: many });
+
+    await handler.handleMessage(ownerMessage("/new"));
+    const rows = rowsOf(sent[0].options);
+    // 8 number buttons + nav row + detached + close
+    expect(rows).toHaveLength(4);
+    expect(rows[0].map((button) => button.text)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(rows[1].map((button) => button.callback_data)).toEqual([undefined, "pg:project:1"]);
+
+    await handler.handleCallbackQuery(callbackQuery("pg:project:1"));
+    expect(edits[0].text).toContain("Страница 2/2");
+    expect(edits[0].text).toContain("1. 📁 <b>proj-8</b>");
+    const page2 = rowsOf(edits[0].options);
+    // 4 remaining numbers + nav + detached + close
+    expect(page2).toHaveLength(4);
+    expect(page2[0].map((button) => button.text)).toEqual(["1", "2", "3", "4"]);
+    expect(page2[1].map((button) => button.callback_data)).toEqual(["pg:project:0", undefined]);
+  });
+
+  test("/status shows the selected project", async () => {
+    const { handler, sent, session } = makeHandler({ projects });
+    session.projectCwd = "/home/user/oss/demo";
+
+    await handler.handleMessage(ownerMessage("/status"));
+
+    expect(sent[0].text).toContain("Проект:");
+    expect(sent[0].text).toContain("/home/user/oss/demo");
+  });
+});
+
+describe("/new-project <path>", () => {
+  test("creates missing folders and starts a session rooted there", async () => {
+    const root = await fs.mkdtemp("/tmp/omp-newproj-");
+    try {
+      const target = `${root}/fresh/nested`;
+      const { handler, sent, calls, session } = makeHandler();
+
+      await handler.handleMessage(ownerMessage(`/new-project ${target}`));
+
+      expect((await fs.stat(target)).isDirectory()).toBe(true);
+      expect(calls).toContain("resetSession");
+      expect(session.projectCwd).toBe(target);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).toContain("Новый диалог.");
+      expect(sent[0].text).toContain(target);
+      expect(sent[0].text).toContain("Папка проекта создана");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves relative paths against the current project and keeps existing folders", async () => {
+    const root = await fs.mkdtemp("/tmp/omp-newproj-");
+    try {
+      const { handler, sent, session } = makeHandler();
+      session.projectCwd = root;
+      await fs.mkdir(`${root}/existing`, { recursive: true });
+      await fs.writeFile(`${root}/existing/notes.txt`, "keep");
+
+      await handler.handleMessage(ownerMessage("/new-project sub/app"));
+      expect((await fs.stat(`${root}/sub/app`)).isDirectory()).toBe(true);
+      expect(session.projectCwd).toBe(`${root}/sub/app`);
+
+      await handler.handleMessage(ownerMessage(`/new-project ${root}/existing`));
+      expect(session.projectCwd).toBe(`${root}/existing`);
+      expect(await fs.readFile(`${root}/existing/notes.txt`, "utf-8")).toBe("keep");
+      expect(sent[sent.length - 1].text).not.toContain("Папка проекта создана");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("shows usage without a path and rejects non-directory paths", async () => {
+    const root = await fs.mkdtemp("/tmp/omp-newproj-");
+    try {
+      const { handler, sent, calls } = makeHandler();
+
+      await handler.handleMessage(ownerMessage("/new-project"));
+      expect(sent[0].text).toContain("Использование");
+      expect(calls).not.toContain("resetSession");
+
+      const filePath = `${root}/file.txt`;
+      await fs.writeFile(filePath, "x");
+      await handler.handleMessage(ownerMessage(`/new-project ${filePath}`));
+      expect(sent[sent.length - 1].text).toContain("Не удалось создать проект");
+      expect(calls).not.toContain("resetSession");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe("Paged reply navigation", () => {
+  test("long agent output is delivered paged and navigates with the two scroll buttons", async () => {
+    const longOutput = Array.from(
+      { length: 6 },
+      (_, index) => `# Section ${index + 1}\n\n${"Body text with details about results. ".repeat(18)}`,
+    ).join("\n\n");
+    const { handler, sent, edits } = makeHandler({ promptOutput: longOutput });
+
+    await handler.handleMessage(ownerMessage("give me the report"));
+
+    const paged = sent.find((entry) => entry.options?.reply_markup);
+    expect(paged).toBeDefined();
+    expect(paged!.text).toContain("Section 1");
+    expect(paged!.text).toContain("Стр. 1/");
+    const markup = paged!.options!.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string; disabled?: unknown }>>;
+    };
+    expect(markup.inline_keyboard[0]).toHaveLength(2);
+    expect(markup.inline_keyboard[0][0].disabled).toEqual({});
+    const nextCallback = markup.inline_keyboard[0][1].callback_data!;
+    expect(nextCallback).toMatch(/^pgm:[0-9a-f]+:1$/);
+
+    await handler.handleCallbackQuery(callbackQuery(nextCallback));
+    expect(edits[edits.length - 1].text).toContain("Section 3");
+    expect(edits[edits.length - 1].text).toContain("Стр. 2/");
+  });
+
+  test("pgm callback keeps arrows disabled at the ends and alerts on stale ids", async () => {
+    const { handler, edits, answers } = makeHandler();
+    const id = (
+      handler as unknown as { registerPagedReply(pages: string[]): string }
+    ).registerPagedReply(["PAGE 0", "PAGE 1", "PAGE 2"]);
+
+    await handler.handleCallbackQuery(callbackQuery(`pgm:${id}:1`));
+    expect(edits[0].text).toBe("PAGE 1");
+    const mid = (edits[0].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string; style?: string }>>;
+    }).inline_keyboard[0];
+    expect(mid[0]).toMatchObject({ text: "◀", callback_data: `pgm:${id}:0`, style: "primary" });
+    expect(mid[1]).toMatchObject({ text: "▶", callback_data: `pgm:${id}:2`, style: "primary" });
+
+    await handler.handleCallbackQuery(callbackQuery(`pgm:${id}:2`));
+    const last = (edits[edits.length - 1].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string; disabled?: unknown }>>;
+    }).inline_keyboard[0];
+    expect(last[0]).toMatchObject({ callback_data: `pgm:${id}:1` });
+    expect(last[1].disabled).toEqual({});
+
+    await handler.handleCallbackQuery(callbackQuery("pgm:deadbeef:0"));
+    expect(answers[answers.length - 1].text).toBe("Сообщение устарело. Задайте вопрос заново.");
   });
 });

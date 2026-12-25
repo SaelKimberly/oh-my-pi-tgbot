@@ -7,9 +7,14 @@ import { AgentBridge } from "../src/services/agent-bridge";
 import {
   archiveSessionDir,
   buildSessionRecap,
+  createDetachedWorkspace,
+  encodeSessionDirName,
   findLocalSession,
   listArchivedSessions,
   listLocalSessions,
+  listProjectSessions,
+  listProjects,
+  readLatestSessionCwd,
   makeSessionDirectoryKey,
   readLatestThinkingLevel,
   readSessionSummary,
@@ -363,5 +368,95 @@ describe("AgentBridge session import and resume", () => {
     expect(makeSessionDirectoryKey(-1001, 42)).toBe("-1001_topic_42");
     expect(await bridge.listArchivedSessions(-1001, 42)).toHaveLength(1);
     expect(await bridge.listArchivedSessions(-1001)).toHaveLength(0);
+  });
+});
+
+describe("Projects from local omp sessions", () => {
+  async function writeProjectSession(ompRoot: string, dirName: string, fileName: string, cwd: string, mtimeMs: number) {
+    const dir = path.join(ompRoot, dirName);
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, fileName);
+    await fs.writeFile(
+      file,
+      `${JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-12-24T10:00:00.000Z", cwd })}\n`,
+    );
+    const date = new Date(mtimeMs);
+    await fs.utimes(file, date, date);
+    return file;
+  }
+
+  test("lists existing project cwds sorted by most recent session", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-projects-"));
+    temporaryRoots.push(root);
+    const ompRoot = path.join(root, "sessions");
+    const older = path.join(root, "work", "older-project");
+    const newer = path.join(root, "work", "newer-project");
+    await fs.mkdir(older, { recursive: true });
+    await fs.mkdir(newer, { recursive: true });
+    const missing = path.join(root, "work", "deleted-project");
+
+    await writeProjectSession(ompRoot, "-older", "2026-12-20T08-00-00-000Z_a.jsonl", older, Date.parse("2026-12-20T08:00:00Z"));
+    await writeProjectSession(ompRoot, "-older", "2026-12-21T08-00-00-000Z_b.jsonl", older, Date.parse("2026-12-21T08:00:00Z"));
+    await writeProjectSession(ompRoot, "-newer", "2026-12-24T10-00-00-000Z_c.jsonl", newer, Date.parse("2026-12-24T10:00:00Z"));
+    await writeProjectSession(ompRoot, "-missing", "2026-12-25T10-00-00-000Z_d.jsonl", missing, Date.parse("2026-12-25T10:00:00Z"));
+
+    const projects = await listProjects(ompRoot);
+    expect(projects.map((project) => project.cwd)).toEqual([newer, older]);
+    expect(projects[0].name).toBe("newer-project");
+    expect(projects[0].sessionCount).toBe(1);
+    expect(projects[1].name).toBe("older-project");
+    expect(projects[1].sessionCount).toBe(2);
+    expect(projects[0].lastUsed.getTime()).toBeGreaterThan(projects[1].lastUsed.getTime());
+  });
+
+  test("returns no projects for a missing sessions root", async () => {
+    expect(await listProjects("/nonexistent/omp/sessions")).toEqual([]);
+  });
+
+  test("createDetachedWorkspace creates a private directory in temp root", async () => {
+    const dir = await createDetachedWorkspace();
+    temporaryRoots.push(dir);
+    expect(dir.startsWith("/tmp/omp-tg-")).toBe(true);
+    expect((await fs.stat(dir)).isDirectory()).toBe(true);
+  });
+});
+
+describe("Project-scoped local sessions", () => {
+  test("encodes project cwds like omp session directory names", () => {
+    expect(encodeSessionDirName(path.join(os.homedir(), "oss/corr-svc"))).toBe("-oss-corr-svc");
+    expect(encodeSessionDirName(os.homedir())).toBe("-");
+    expect(encodeSessionDirName("/opt/other")).toBe("--opt-other--");
+  });
+
+  test("lists all local sessions of one project, newest first", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-project-sessions-"));
+    temporaryRoots.push(root);
+    const ompRoot = path.join(root, "sessions");
+    const projectCwd = path.join(root, "demo-project");
+    await fs.mkdir(projectCwd, { recursive: true });
+    const dir = path.join(ompRoot, encodeSessionDirName(projectCwd));
+    await fs.mkdir(dir, { recursive: true });
+
+    const write = async (name: string, id: string, title: string, mtime: string) => {
+      const file = path.join(dir, `${name}.jsonl`);
+      await fs.writeFile(
+        file,
+        `${JSON.stringify({ type: "session", version: 3, id, timestamp: mtime, cwd: projectCwd, title })}\n`,
+      );
+      const date = new Date(mtime);
+      await fs.utimes(file, date, date);
+    };
+    await write("2026-12-20T10-00-00-000Z_old", "old", "Older", "2026-12-20T10:00:00Z");
+    await write("2026-12-24T10-00-00-000Z_new", "new", "Newest", "2026-12-24T10:00:00Z");
+    await write("2026-12-22T10-00-00-000Z_mid", "mid", "Middle", "2026-12-22T10:00:00Z");
+    await fs.writeFile(path.join(dir, "notes.txt"), "ignored");
+
+    const sessions = await listProjectSessions(ompRoot, projectCwd);
+    expect(sessions.map((session) => session.id)).toEqual(["new", "mid", "old"]);
+    expect(sessions[0].title).toBe("Newest");
+    expect(await listProjectSessions(ompRoot, "/home/user/oss/no-such-project")).toEqual([]);
+
+    expect(await readLatestSessionCwd(dir)).toBe(projectCwd);
+    expect(await readLatestSessionCwd(path.join(root, "missing"))).toBeUndefined();
   });
 });

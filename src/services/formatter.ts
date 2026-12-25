@@ -15,7 +15,7 @@ export const CUSTOM_EMOJI_TAG_RE = /<tg-emoji\s+emoji-id="([^"]+)">([\s\S]*?)<\/
 const VALID_TG_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?)>/gi;
 
 // Rich messages additionally support block-level tags such as <footer> and <details>.
-const VALID_RICH_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?|footer|details|summary)>/gi;
+const VALID_RICH_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?|footer|details|summary|cite)>/gi;
 
 // Strictly allowed Telegram reactions
 export const ALLOWED_REACTION_EMOJIS = new Set(["❤", "❤️", "👍", "🔥", "👎"]);

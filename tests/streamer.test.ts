@@ -475,3 +475,237 @@ describe("Thinking level glyphs (oh-my-pi style)", () => {
     }
   });
 });
+
+describe("Advisor notes display", () => {
+  test("renders advisor notes as colored blockquotes with cite before the footer in rich messages", async () => {
+    const rich: Array<{ html?: string }> = [];
+    const client = {
+      sendMessageDraft: async () => true,
+      sendRichMessageDraft: async () => true,
+      sendRichMessage: async (_chatId: number, message: { html?: string }) => {
+        rich.push({ html: message.html });
+        return { message_id: 1, date: 0, chat: { id: 1, type: "private" } };
+      },
+      sendMessage: async () => ({ message_id: 1, date: 0, chat: { id: 1, type: "private" } }),
+      editMessageText: async () => true,
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+
+    const streamer = new TelegramStreamConsumer({
+      chatId: 1,
+      client,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: true,
+      debounceMs: 60_000,
+    });
+    await streamer.start();
+    streamer.onTextDelta("Answer");
+    streamer.onAdvisorNotes([
+      { note: "Missing test", severity: "concern", advisor: "reviewer" },
+      { note: "Broken build", severity: "blocker" },
+      { note: "Typo", severity: "nit" },
+    ]);
+    // Duplicate notes are ignored.
+    streamer.onAdvisorNotes([{ note: "Broken build", severity: "blocker" }]);
+    expect(streamer.getAdvisorNotes()).toHaveLength(3);
+
+    const progress = (streamer as unknown as { buildProgressHtml(rich?: boolean): string }).buildProgressHtml(true);
+    expect(progress).toContain("⚠️ <b>Advisor · reviewer · concern</b>");
+
+    streamer.setFooterMeta({ durationMs: 1000, tokens: 10, model: "prov/model" });
+    await streamer.finalize();
+
+    const html = rich[0].html!;
+    expect(html).toContain("<blockquote>⚠️ <b>Advisor · reviewer · concern</b>");
+    expect(html).toContain("<cite>⚠️ reviewer · concern</cite></blockquote>");
+    expect(html).toContain("<blockquote>⛔ <b>Advisor · blocker</b>");
+    expect(html).toContain("<blockquote>👀 <b>Advisor · nit</b>");
+    // Notes sit inside the body, before the turn footer.
+    expect(html.indexOf("Advisor · reviewer · concern")).toBeLessThan(html.indexOf("<footer>"));
+    expect(html.indexOf("Answer")).toBeLessThan(html.indexOf("Advisor · reviewer · concern"));
+  });
+
+  test("renders plain blockquote notes without cite in standard HTML (groups)", async () => {
+    const edits: string[] = [];
+    const client = {
+      sendMessage: async () => ({ message_id: 5, date: 0, chat: { id: -1, type: "group" } }),
+      editMessageText: async (_chatId: number, _id: number, text: string) => {
+        edits.push(text);
+        return true;
+      },
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+
+    const streamer = new TelegramStreamConsumer({
+      chatId: -1,
+      client,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: false,
+      debounceMs: 60_000,
+    });
+    await streamer.start();
+    streamer.onTextDelta("Body");
+    streamer.onAdvisorNotes([{ note: "Check X", severity: "blocker" }]);
+    await streamer.finalize();
+
+    expect(edits[0]).toContain("<blockquote>⛔ <b>Advisor · blocker</b>\nCheck X</blockquote>");
+    expect(edits[0]).not.toContain("<cite>");
+  });
+});
+
+describe("Long output: rich limit and paged view", () => {
+  test("private rich message stays single up to the Bot API rich limit (32k chars), no buttons", async () => {
+    const rich: Array<{ html?: string; options?: Record<string, unknown> }> = [];
+    const client = {
+      sendMessageDraft: async () => true,
+      sendRichMessageDraft: async () => true,
+      sendRichMessage: async (_chatId: number, message: { html?: string }, options?: Record<string, unknown>) => {
+        rich.push({ html: message.html, options });
+        return { message_id: 1, date: 0, chat: { id: 1, type: "private" } };
+      },
+      sendMessage: async () => ({ message_id: 1, date: 0, chat: { id: 1, type: "private" } }),
+      editMessageText: async () => true,
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+
+    const streamer = new TelegramStreamConsumer({
+      chatId: 1,
+      client,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: true,
+      debounceMs: 60_000,
+    });
+    await streamer.start();
+    streamer.onTextDelta(`# Long output\n\n${"Detailed sentence about behavior. ".repeat(220)}`);
+    await streamer.finalize();
+
+    expect(rich).toHaveLength(1);
+    expect(rich[0].html!.length).toBeGreaterThan(3900);
+    expect(rich[0].html!.length).toBeLessThan(32000);
+    expect(rich[0].options?.reply_markup).toBeUndefined();
+  });
+
+  test("long standard output becomes a two-button paged view split on headings", async () => {
+    const sent: Array<{ text: string; options?: Record<string, unknown> }> = [];
+    const edits: Array<{ text: string; options?: Record<string, unknown> }> = [];
+    const registered: string[][] = [];
+    const client = {
+      sendMessage: async (_chatId: number, text: string, options?: Record<string, unknown>) => {
+        sent.push({ text, options });
+        return { message_id: 5, date: 0, chat: { id: -1, type: "group" } };
+      },
+      editMessageText: async (
+        _chatId: number,
+        _id: number,
+        text: string,
+        options?: Record<string, unknown>,
+      ) => {
+        edits.push({ text, options });
+        return true;
+      },
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+
+    const paragraphs = Array.from({ length: 6 }, (_, index) =>
+      `# Header ${index + 1}\n\n${"Section body words that describe the result. ".repeat(18)}`,
+    ).join("\n\n");
+
+    const streamer = new TelegramStreamConsumer({
+      chatId: -1,
+      client,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: false,
+      debounceMs: 60_000,
+      registerPagedMessage: (pages: string[]) => {
+        registered.push(pages);
+        return "testpage";
+      },
+    });
+    await streamer.start();
+    streamer.onTextDelta(paragraphs);
+    await streamer.finalize();
+
+    expect(registered).toHaveLength(1);
+    const pages = registered[0];
+    expect(pages.length).toBeGreaterThan(1);
+    // Semantic split: the first page keeps whole sections and does not start mid-section.
+    expect(pages[0]).toContain("Header 1");
+    expect(pages[0]).not.toContain("Header 3");
+    expect(pages[1]).toContain("Header 3");
+    expect(pages[0]).toContain("Стр. 1/");
+    expect(pages[pages.length - 1]).toContain(`Стр. ${pages.length}/${pages.length}`);
+    for (const page of pages) {
+      expect(page.length).toBeLessThanOrEqual(4096);
+    }
+
+    // Final edit shows page 0 with two scroll buttons; no overflow messages were sent.
+    expect(sent).toHaveLength(1); // initial progress message
+    expect(edits).toHaveLength(1);
+    expect(edits[0].text).toBe(pages[0]);
+    const markup = edits[0].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string; disabled?: unknown; style?: string }>>;
+    };
+    expect(markup.inline_keyboard).toHaveLength(1);
+    expect(markup.inline_keyboard[0]).toHaveLength(2);
+    expect(markup.inline_keyboard[0][0]).toMatchObject({ text: "◀", disabled: {} });
+    expect(markup.inline_keyboard[0][1]).toMatchObject({
+      text: "▶",
+      callback_data: "pgm:testpage:1",
+      style: "primary",
+    });
+  });
+
+  test("short standard answer is a single message without pager buttons", async () => {
+    const edits: Array<{ text: string; options?: Record<string, unknown> }> = [];
+    let registered = 0;
+    const client = {
+      sendMessage: async () => ({ message_id: 5, date: 0, chat: { id: -1, type: "group" } }),
+      editMessageText: async (_chatId: number, _id: number, text: string, options?: Record<string, unknown>) => {
+        edits.push({ text, options });
+        return true;
+      },
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+
+    const streamer = new TelegramStreamConsumer({
+      chatId: -1,
+      client,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: false,
+      debounceMs: 60_000,
+      registerPagedMessage: () => {
+        registered++;
+        return "unused";
+      },
+    });
+    await streamer.start();
+    streamer.onTextDelta("Short answer");
+    await streamer.finalize();
+
+    expect(registered).toBe(0);
+    expect(edits).toHaveLength(1);
+    expect(edits[0].text).toContain("Short answer");
+    expect(edits[0].text).not.toContain("Стр.");
+    expect(edits[0].options?.reply_markup).toEqual({ inline_keyboard: [] });
+  });
+});

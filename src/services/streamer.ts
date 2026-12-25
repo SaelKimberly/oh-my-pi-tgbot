@@ -6,6 +6,7 @@
 
 import type { TelegramClient } from "../bot/telegram-client";
 import type {
+  TelegramInlineKeyboardButton,
   TelegramInlineKeyboardMarkup,
   TelegramMessage,
   TelegramReactionType,
@@ -30,6 +31,14 @@ const RECENT_BLOCK_WINDOW = 4;
 const MAX_THINKING_CHARS = 1800;
 /** Maximum characters of the latest code block shown in the progress view. */
 const MAX_LATEST_CODE_CHARS = 1600;
+/** Bot API rich messages allow up to 32768 chars; keep a safety margin. */
+const RICH_SINGLE_MESSAGE_CHAR_LIMIT = 32000;
+/** Standard HTML page target length (Telegram hard limit: 4096 chars/message). */
+const STANDARD_PAGE_CHAR_LIMIT = 3400;
+/** Single standard HTML message threshold before switching to the paged view. */
+const STANDARD_SINGLE_MESSAGE_LIMIT = 3900;
+/** Markdown source budget per page slice. */
+const PAGE_MARKDOWN_BUDGET = 2400;
 
 export interface StreamerOptions {
   chatId: number;
@@ -46,8 +55,10 @@ export interface StreamerOptions {
   useDrafts?: boolean;
   /** Deliver the final private-chat answer via sendRichMessage (native tables, details). */
   useRichMessages?: boolean;
-  /** Inline keyboard attached to the final answer (e.g. retry / reply / status). */
+  /** Optional inline keyboard attached to the final answer. */
   finalReplyMarkup?: TelegramInlineKeyboardMarkup;
+  /** Register paged HTML output; returns an id for `pgm:<id>:<page>` callbacks. */
+  registerPagedMessage?: (pages: string[]) => string;
 }
 
 const STOP_MARKUP: TelegramInlineKeyboardMarkup = {
@@ -115,6 +126,17 @@ function formatThinkingLevel(level: string, auto: boolean): string {
   return auto ? `${text} (auto)` : text;
 }
 
+/** One advisor note from omp's advisor runtime (custom message `advisor`). */
+export interface AdvisorNote {
+  note: string;
+  severity?: "nit" | "concern" | "blocker";
+  advisor?: string;
+}
+
+function advisorSeverityBadge(severity: AdvisorNote["severity"]): string {
+  return severity === "blocker" ? "⛔" : severity === "concern" ? "⚠️" : "👀";
+}
+
 function formatDuration(ms: number): string {
   const seconds = Math.max(0, ms) / 1000;
   if (seconds < 60) return `${seconds.toFixed(1)}s`;
@@ -134,6 +156,123 @@ function shortModelName(selector: string): string {
   return parts[parts.length - 1] || selector;
 }
 
+function advisorNoteKey(note: AdvisorNote): string {
+  return `${note.severity ?? "nit"}|${note.advisor ?? ""}|${note.note.trim()}`;
+}
+
+/** Two-button scroll keyboard (◀ / ▶) for a paged agent reply. */
+export function buildPagedReplyMarkup(
+  id: string,
+  page: number,
+  totalPages: number,
+): TelegramInlineKeyboardMarkup {
+  const prev: TelegramInlineKeyboardButton =
+    page > 0
+      ? { text: "◀", style: "primary", callback_data: `pgm:${id}:${page - 1}` }
+      : { text: "◀", disabled: {} };
+  const next: TelegramInlineKeyboardButton =
+    page < totalPages - 1
+      ? { text: "▶", style: "primary", callback_data: `pgm:${id}:${page + 1}` }
+      : { text: "▶", disabled: {} };
+  return { inline_keyboard: [[prev, next]] };
+}
+
+/** Split markdown into semantic units: headings and paragraphs (code fences stay intact). */
+function splitSemanticUnits(source: string): string[] {
+  const lines = source.split("\n");
+  const units: string[] = [];
+  let current: string[] = [];
+  let inFence = false;
+  const flush = () => {
+    const unit = current.join("\n").trim();
+    if (unit) units.push(unit);
+    current = [];
+  };
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      current.push(line);
+      continue;
+    }
+    if (!inFence) {
+      if (trimmed === "") {
+        flush();
+        continue;
+      }
+      if (/^#{1,6}\s/.test(trimmed) && current.length > 0) {
+        flush();
+      }
+    }
+    current.push(line);
+  }
+  flush();
+  return units;
+}
+
+/** Split an oversized unit, preferring line breaks, then falling back to mid-paragraph cuts. */
+function splitOversizedUnit(unit: string, budget: number): string[] {
+  if (unit.length <= budget) return [unit];
+  const parts: string[] = [];
+  const lines = unit.split("\n");
+  if (lines.length > 1) {
+    let current = "";
+    const flush = () => {
+      if (current) parts.push(current);
+      current = "";
+    };
+    for (const line of lines) {
+      if (line.length > budget) {
+        flush();
+        for (let i = 0; i < line.length; i += budget) parts.push(line.slice(i, i + budget));
+        continue;
+      }
+      if (!current) {
+        current = line;
+      } else if (current.length + 1 + line.length <= budget) {
+        current += `\n${line}`;
+      } else {
+        flush();
+        current = line;
+      }
+    }
+    flush();
+    return parts;
+  }
+  for (let i = 0; i < unit.length; i += budget) parts.push(unit.slice(i, i + budget));
+  return parts;
+}
+
+/** Build semantic markdown pages: break at headers/paragraphs, mid-paragraph as a last resort. */
+function splitMarkdownPages(source: string, budget = PAGE_MARKDOWN_BUDGET): string[] {
+  const units = splitSemanticUnits(source);
+  const pages: string[] = [];
+  let current = "";
+  const flushPage = () => {
+    if (current.trim()) pages.push(current.trim());
+    current = "";
+  };
+  for (const unit of units) {
+    // Prefer starting a page at a heading once the current page has substance.
+    if (/^#{1,6}\s/.test(unit.trimStart()) && current.trim().length >= budget * 0.4) {
+      flushPage();
+    }
+    for (const piece of splitOversizedUnit(unit, budget)) {
+      if (!current) {
+        current = piece;
+      } else if (current.length + 2 + piece.length <= budget) {
+        current += `\n\n${piece}`;
+      } else {
+        flushPage();
+        current = piece;
+      }
+    }
+  }
+  flushPage();
+  if (pages.length === 0) pages.push("");
+  return pages;
+}
+
 export class TelegramStreamConsumer {
   private readonly chatId: number;
   private readonly messageThreadId?: number;
@@ -147,6 +286,7 @@ export class TelegramStreamConsumer {
   private readonly draftId: number;
   private readonly useRichMessages: boolean;
   private readonly finalReplyMarkup?: TelegramInlineKeyboardMarkup;
+  private readonly registerPagedMessage?: (pages: string[]) => string;
   private draftSendFailed = false;
   private richDraftFailed = false;
 
@@ -154,6 +294,8 @@ export class TelegramStreamConsumer {
   private activeToolIntent: string | null = null;
   /** Activity blocks in chronological order (thinking, code, tool calls). */
   private blocks: ActivityBlock[] = [];
+  /** Advisor notes delivered by omp's advisor runtime during this turn. */
+  private advisorNotes: AdvisorNote[] = [];
   private lastCodeFenceCount = 0;
   private accumulatedText = "";
   private sentMessage: TelegramMessage | null = null;
@@ -179,6 +321,7 @@ export class TelegramStreamConsumer {
     this.draftId = (Date.now() % 1_000_000_000) + Math.floor(Math.random() * 1_000_000) + 1;
     this.useRichMessages = options.useRichMessages !== false;
     this.finalReplyMarkup = options.finalReplyMarkup;
+    this.registerPagedMessage = options.registerPagedMessage;
   }
 
   async start(): Promise<void> {
@@ -315,6 +458,32 @@ export class TelegramStreamConsumer {
     this.scheduleRender();
   }
 
+  /** Collect advisor notes (from omp `message_end` custom `advisor` messages). */
+  onAdvisorNotes(notes: AdvisorNote[]): void {
+    let changed = false;
+    for (const note of notes) {
+      const text = typeof note?.note === "string" ? note.note.trim() : "";
+      if (!text) continue;
+      const key = `${note.severity ?? "nit"}|${note.advisor ?? ""}|${text}`;
+      if (this.advisorNotes.some((existing) => advisorNoteKey(existing) === key)) continue;
+      this.advisorNotes.push({
+        note: text,
+        severity:
+          note.severity === "nit" || note.severity === "concern" || note.severity === "blocker"
+            ? note.severity
+            : undefined,
+        advisor: typeof note.advisor === "string" && note.advisor.trim() ? note.advisor.trim() : undefined,
+      });
+      changed = true;
+    }
+    if (changed) this.scheduleRender();
+  }
+
+  /** Advisor notes collected during the current (or last) turn. */
+  getAdvisorNotes(): AdvisorNote[] {
+    return this.advisorNotes.map((note) => ({ ...note }));
+  }
+
   private toolEmoji(toolName: string): string {
     const name = toolName.toLowerCase();
     if (name === "bash" || name.includes("shell")) return "💻";
@@ -378,6 +547,33 @@ export class TelegramStreamConsumer {
 
   private renderFooterPlain(): string {
     return this.footerParts().join(" · ");
+  }
+
+  /** Render one advisor note as a colored note block (blockquote + cite in rich mode). */
+  private renderAdvisorNote(note: AdvisorNote, rich: boolean): string {
+    const severity = note.severity ?? "nit";
+    const badge = advisorSeverityBadge(note.severity);
+    const source = note.advisor ? `${escapeHtml(note.advisor)} · ${severity}` : severity;
+    const text = escapeHtml(note.note);
+    if (rich) {
+      return `<blockquote>${badge} <b>Advisor · ${source}</b>\n${text}<cite>${badge} ${source}</cite></blockquote>`;
+    }
+    return `<blockquote>${badge} <b>Advisor · ${source}</b>\n${text}</blockquote>`;
+  }
+
+  private renderAdvisorNotesHtml(rich: boolean): string {
+    return this.advisorNotes.map((note) => this.renderAdvisorNote(note, rich)).join("\n");
+  }
+
+  private renderAdvisorNotesPlain(): string {
+    return this.advisorNotes
+      .map((note) => {
+        const severity = note.severity ?? "nit";
+        const badge = advisorSeverityBadge(note.severity);
+        const who = note.advisor ? `${note.advisor} · ` : "";
+        return `${badge} Advisor (${who}${severity}): ${note.note}`;
+      })
+      .join("\n");
   }
 
   private formatToolIntent(name: string, args: Record<string, unknown>): string {
@@ -486,6 +682,12 @@ export class TelegramStreamConsumer {
       parts.push("⚡ <i>Thinking...</i>");
     }
 
+    const advisorHtml = this.renderAdvisorNotesHtml(rich);
+    if (advisorHtml) {
+      parts.push("");
+      parts.push(advisorHtml);
+    }
+
     return parts.join("\n");
   }
 
@@ -571,6 +773,168 @@ export class TelegramStreamConsumer {
     }
   }
 
+  /** Convert semantic markdown pages to HTML page bodies, reserving room for annotations. */
+  private buildStandardPageBodies(cleanFinal: string, annotations: string): string[] {
+    const sources = splitMarkdownPages(cleanFinal);
+    let pages: string[] = [];
+    for (const source of sources) {
+      const html = mdToTelegramHtml(source);
+      if (!html.trim()) continue;
+      if (html.length <= STANDARD_PAGE_CHAR_LIMIT) {
+        pages.push(html);
+      } else {
+        pages.push(...splitTelegramText(html, STANDARD_PAGE_CHAR_LIMIT));
+      }
+    }
+    if (pages.length === 0) pages = ["<i>(Done)</i>"];
+
+    if (annotations) {
+      const limitForLast = Math.max(300, 3900 - annotations.length - 40);
+      const last = pages[pages.length - 1];
+      if (last.length > limitForLast) {
+        try {
+          pages.splice(pages.length - 1, 1, ...splitTelegramText(last, limitForLast));
+        } catch {
+          // Keep the page as-is; delivery will fall back to plain text if needed.
+        }
+      }
+    }
+    return pages;
+  }
+
+  /** Decorate page bodies: emoji strip on the first page, page label, notes+footer on the last. */
+  private decorateStandardPages(
+    pageBodies: string[],
+    blockStrip: string,
+    annotations: string,
+  ): string[] {
+    const total = pageBodies.length;
+    return pageBodies.map((body, index) => {
+      const parts: string[] = [];
+      if (index === 0 && blockStrip) parts.push(blockStrip);
+      parts.push(body);
+      if (total > 1) parts.push(`<i>Стр. ${index + 1}/${total}</i>`);
+      if (index === total - 1 && annotations) parts.push(annotations);
+      return parts.join("\n\n");
+    });
+  }
+
+  private async deliverSingleHtml(html: string): Promise<void> {
+    if (this.sentMessage) {
+      await this.client.editMessageText(this.chatId, this.sentMessage.message_id, html, {
+        parse_mode: "HTML",
+        reply_markup: this.finalReplyMarkup ?? { inline_keyboard: [] },
+      });
+    } else {
+      await this.client.sendMessage(this.chatId, html, {
+        message_thread_id: this.messageThreadId,
+        reply_to_message_id: this.replyToMessageId,
+        parse_mode: "HTML",
+        ...(this.finalReplyMarkup ? { reply_markup: this.finalReplyMarkup } : {}),
+      });
+    }
+  }
+
+  /** Standard HTML delivery: one message when it fits, otherwise a two-button paged view. */
+  private async deliverStandardHtml(
+    cleanFinal: string,
+    blockStrip: string,
+    footerHtml: string,
+    advisorStandard: string,
+  ): Promise<void> {
+    const annotations = [advisorStandard, footerHtml].filter(Boolean).join("\n\n");
+    const bodyHtml = mdToTelegramHtml(cleanFinal) || "<i>(Done)</i>";
+    const singleHtml = [blockStrip, bodyHtml, annotations].filter(Boolean).join("\n\n");
+
+    if (singleHtml.length <= STANDARD_SINGLE_MESSAGE_LIMIT) {
+      await this.deliverSingleHtml(singleHtml);
+      return;
+    }
+
+    const pageBodies = this.buildStandardPageBodies(cleanFinal, annotations);
+    const pages = this.decorateStandardPages(pageBodies, blockStrip, annotations);
+
+    if (pages.length <= 1) {
+      await this.deliverSingleHtml(pages[0] ?? "<i>(Done)</i>");
+      return;
+    }
+
+    const pagedId = this.registerPagedMessage?.(pages);
+    if (!pagedId) {
+      // No page registry available: legacy chunked delivery.
+      const chunks = splitTelegramText(singleHtml, 3800);
+      if (this.sentMessage) {
+        await this.client.editMessageText(this.chatId, this.sentMessage.message_id, chunks[0] || "<i>(Done)</i>", {
+          parse_mode: "HTML",
+          reply_markup: this.finalReplyMarkup ?? { inline_keyboard: [] },
+        });
+        for (let i = 1; i < chunks.length; i++) {
+          await this.client.sendMessage(this.chatId, chunks[i], {
+            message_thread_id: this.messageThreadId,
+            reply_to_message_id: this.sentMessage.message_id,
+            parse_mode: "HTML",
+          });
+        }
+      } else {
+        for (let i = 0; i < chunks.length; i++) {
+          await this.client.sendMessage(this.chatId, chunks[i], {
+            message_thread_id: this.messageThreadId,
+            reply_to_message_id: this.replyToMessageId,
+            parse_mode: "HTML",
+            ...(i === 0 && this.finalReplyMarkup ? { reply_markup: this.finalReplyMarkup } : {}),
+          });
+        }
+      }
+      return;
+    }
+
+    const markup = buildPagedReplyMarkup(pagedId, 0, pages.length);
+    if (this.sentMessage) {
+      await this.client.editMessageText(this.chatId, this.sentMessage.message_id, pages[0], {
+        parse_mode: "HTML",
+        reply_markup: markup,
+      });
+    } else {
+      await this.client.sendMessage(this.chatId, pages[0], {
+        message_thread_id: this.messageThreadId,
+        reply_to_message_id: this.replyToMessageId,
+        parse_mode: "HTML",
+        reply_markup: markup,
+      });
+    }
+  }
+
+  private async deliverPlainFallback(cleanFinal: string, blockStrip: string): Promise<void> {
+    const footerPlain = this.renderFooterPlain();
+    const advisorPlain = this.renderAdvisorNotesPlain();
+    const plainSource = stripCustomEmoji(cleanFinal || "(No output)");
+    const characters = Array.from(
+      [blockStrip, plainSource, advisorPlain, footerPlain].filter(Boolean).join("\n\n"),
+    );
+    const plainChunks: string[] = [];
+    for (let i = 0; i < characters.length; i += 3800) {
+      plainChunks.push(characters.slice(i, i + 3800).join(""));
+    }
+    if (this.sentMessage) {
+      await this.client.editMessageText(this.chatId, this.sentMessage.message_id, plainChunks[0], {
+        reply_markup: this.finalReplyMarkup ?? { inline_keyboard: [] },
+      });
+      for (let i = 1; i < plainChunks.length; i++) {
+        await this.client.sendMessage(this.chatId, plainChunks[i], {
+          message_thread_id: this.messageThreadId,
+          reply_to_message_id: this.sentMessage.message_id,
+        });
+      }
+    } else {
+      for (const plainChunk of plainChunks) {
+        await this.client.sendMessage(this.chatId, plainChunk, {
+          message_thread_id: this.messageThreadId,
+          reply_to_message_id: this.replyToMessageId,
+        });
+      }
+    }
+  }
+
   async finalize(): Promise<void> {
     if (this.isFinalized) return;
     this.isFinalized = true;
@@ -616,15 +980,18 @@ export class TelegramStreamConsumer {
     const cleanFinal = stripThinkTags(cleanRaw);
     const blockStrip = this.formatBlockStrip();
 
-    const footerHtml = this.renderFooterHtml();
+    const footerRich = this.renderFooterHtml(true);
+    const footerHtml = this.renderFooterHtml(false);
 
-    // 3a. Private chats with drafts: deliver a rich message (native tables / details).
+    // 3a. Private chats with drafts: one rich message (rich limit: 32768 chars / 500 blocks).
     if (this.draftMode && this.useRichMessages) {
-      const richSource =
-        [blockStrip, cleanFinal, this.renderFooterHtml(true)].filter(Boolean).join("\n\n") ||
-        "(Готово)";
-      const richHtml = mdToRichHtml(richSource);
-      if (richHtml && richHtml.length <= 3900) {
+      const bodyRich = mdToRichHtml(
+        [blockStrip, cleanFinal].filter(Boolean).join("\n\n") || "(Готово)",
+      );
+      const richHtml = [bodyRich, this.renderAdvisorNotesHtml(true), footerRich]
+        .filter(Boolean)
+        .join("\n\n");
+      if (richHtml && richHtml.length <= RICH_SINGLE_MESSAGE_CHAR_LIMIT) {
         try {
           await this.client.sendRichMessage(
             this.chatId,
@@ -637,88 +1004,22 @@ export class TelegramStreamConsumer {
           );
           return;
         } catch {
-          // Rich message delivery failed; fall back to standard HTML below.
+          // Rich message delivery failed (or too many blocks); fall back to standard/paged HTML.
         }
       }
     }
 
-    let finalHtml = mdToTelegramHtml(cleanFinal);
-
-    if (!finalHtml || finalHtml.trim() === "") {
-      finalHtml = "<i>(Done)</i>";
-    }
-
-    // 4. Split into chunks if exceeds Telegram 4096 limit
-    const chunks = splitTelegramText(finalHtml, 3800);
-    if (blockStrip) {
-      chunks[0] = `${blockStrip}\n\n${chunks[0] ?? ""}`;
-    }
-    if (footerHtml && chunks.length > 0) {
-      chunks[chunks.length - 1] = `${chunks[chunks.length - 1]}\n\n${footerHtml}`;
-    }
-
+    // 3b. Standard HTML: single message when it fits, otherwise a two-button paged view.
     try {
-      if (this.sentMessage) {
-        // Edit first message with chunk 0 (attach the final action keyboard)
-        await this.client.editMessageText(
-          this.chatId,
-          this.sentMessage.message_id,
-          chunks[0] || "<i>(Done)</i>",
-          {
-            parse_mode: "HTML",
-            // Always replace the progress keyboard (e.g. the Stop button) with the final one.
-            reply_markup: this.finalReplyMarkup ?? { inline_keyboard: [] },
-          },
-        );
-
-        // Send any overflow chunks as new messages
-        for (let i = 1; i < chunks.length; i++) {
-          await this.client.sendMessage(this.chatId, chunks[i], {
-            message_thread_id: this.messageThreadId,
-            reply_to_message_id: this.sentMessage.message_id,
-            parse_mode: "HTML",
-          });
-        }
-      } else {
-        // Send all chunks
-        for (let i = 0; i < chunks.length; i++) {
-          await this.client.sendMessage(this.chatId, chunks[i], {
-            message_thread_id: this.messageThreadId,
-            reply_to_message_id: this.replyToMessageId,
-            parse_mode: "HTML",
-            ...(i === 0 && this.finalReplyMarkup ? { reply_markup: this.finalReplyMarkup } : {}),
-          });
-        }
-      }
+      await this.deliverStandardHtml(
+        cleanFinal,
+        blockStrip,
+        footerHtml,
+        this.renderAdvisorNotesHtml(false),
+      );
     } catch {
       // Fallback: send as unformatted plain text if HTML was somehow rejected
-      const footerPlain = this.renderFooterPlain();
-      const plainSource = stripCustomEmoji(cleanFinal || "(No output)");
-      const characters = Array.from(
-        [blockStrip, plainSource, footerPlain].filter(Boolean).join("\n\n"),
-      );
-      const plainChunks: string[] = [];
-      for (let i = 0; i < characters.length; i += 3800) {
-        plainChunks.push(characters.slice(i, i + 3800).join(""));
-      }
-      if (this.sentMessage) {
-        await this.client.editMessageText(this.chatId, this.sentMessage.message_id, plainChunks[0], {
-          reply_markup: this.finalReplyMarkup ?? { inline_keyboard: [] },
-        });
-        for (let i = 1; i < plainChunks.length; i++) {
-          await this.client.sendMessage(this.chatId, plainChunks[i], {
-            message_thread_id: this.messageThreadId,
-            reply_to_message_id: this.sentMessage.message_id,
-          });
-        }
-      } else {
-        for (const plainChunk of plainChunks) {
-          await this.client.sendMessage(this.chatId, plainChunk, {
-            message_thread_id: this.messageThreadId,
-            reply_to_message_id: this.replyToMessageId,
-          });
-        }
-      }
+      await this.deliverPlainFallback(cleanFinal, blockStrip);
     }
   }
 

@@ -10,6 +10,7 @@ import type { TelegramClient } from "./telegram-client";
 export const OWNER_COMMANDS: TelegramBotCommand[] = [
   { command: "start", description: "🚀 Главное меню и статус" },
   { command: "new", description: "🧹 Новый диалог (текущий в архив)" },
+  { command: "newproject", description: "📁 Новый проект в папке и сессия в нём" },
   { command: "resume", description: "🕘 Вернуться к прошлому диалогу" },
   { command: "import", description: "📥 Продолжить локальную сессию OMP" },
   { command: "model", description: "🎯 Сменить модель LLM" },

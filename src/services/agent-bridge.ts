@@ -14,11 +14,14 @@ import {
   findLocalSession,
   listArchivedSessions,
   listLocalSessions,
+  listProjectSessions,
+  listProjects,
   makeSessionDirectoryKey,
   readLatestThinkingLevel,
   readSessionSummary,
   restoreArchivedSession,
   type ArchivedSession,
+  type ProjectInfo,
   type SessionSummary,
 } from "./session-library";
 
@@ -341,6 +344,7 @@ export class AgentBridge {
       session.lastThinkingConfigured = undefined;
       session.pendingForkPath = undefined;
       session.pendingForkCwd = undefined;
+      session.projectCwd = undefined;
       return true;
     }
     return true;
@@ -348,6 +352,14 @@ export class AgentBridge {
 
   async listLocalSessions(limit = 10): Promise<SessionSummary[]> {
     return listLocalSessions(this.config.ompSessionsRoot, limit);
+  }
+
+  async listProjects(): Promise<ProjectInfo[]> {
+    return listProjects(this.config.ompSessionsRoot);
+  }
+
+  async listProjectSessions(cwd: string, limit = 100): Promise<SessionSummary[]> {
+    return listProjectSessions(this.config.ompSessionsRoot, cwd, limit);
   }
 
   async findLocalSession(query: string): Promise<SessionSummary | undefined> {
@@ -396,6 +408,7 @@ export class AgentBridge {
     }
     session.pendingForkPath = forkSource;
     session.pendingForkCwd = source.cwd || undefined;
+    session.projectCwd = source.cwd || undefined;
     session.totalTokens = 0;
     session.totalCost = 0;
     session.lastActiveAt = Date.now();
@@ -441,6 +454,7 @@ export class AgentBridge {
     session.lastThinkingConfigured = undefined;
     session.pendingForkPath = undefined;
     session.pendingForkCwd = undefined;
+    session.projectCwd = restored.cwd || undefined;
     return restored;
   }
 
@@ -533,6 +547,8 @@ export class AgentBridge {
     let effectiveCwd = session.workspaceDir;
     if (forkPath && forkCwd && (await this.directoryExists(forkCwd))) {
       effectiveCwd = forkCwd;
+    } else if (!forkPath && session.projectCwd && (await this.directoryExists(session.projectCwd))) {
+      effectiveCwd = session.projectCwd;
     }
 
     const args = [
@@ -772,6 +788,36 @@ export class AgentBridge {
         if (update && update.type === "text_delta" && update.delta) {
           streamer.onTextDelta(update.delta);
           producedText = true;
+        }
+        break;
+      }
+
+      case "message_end": {
+        const message = event.message as
+          | {
+              role?: string;
+              customType?: string;
+              details?: { notes?: unknown };
+            }
+          | undefined;
+        if (message?.role === "custom" && message.customType === "advisor") {
+          const rawNotes = Array.isArray(message.details?.notes) ? message.details.notes : [];
+          const notes = rawNotes
+            .map((entry) => entry as { note?: unknown; severity?: unknown; advisor?: unknown })
+            .filter((entry) => typeof entry?.note === "string" && entry.note.trim().length > 0)
+            .map((entry) => ({
+              note: entry.note as string,
+              severity:
+                entry.severity === "nit"
+                  ? ("nit" as const)
+                  : entry.severity === "concern"
+                    ? ("concern" as const)
+                    : entry.severity === "blocker"
+                      ? ("blocker" as const)
+                      : undefined,
+              advisor: typeof entry.advisor === "string" ? entry.advisor : undefined,
+            }));
+          if (notes.length > 0) streamer.onAdvisorNotes?.(notes);
         }
         break;
       }

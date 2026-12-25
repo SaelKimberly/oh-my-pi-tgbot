@@ -4,8 +4,9 @@
  */
 
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { BotConfig } from "../core/config";
 import type {
   EphemeralMessageParameters,
@@ -19,8 +20,15 @@ import type {
 import type { AgentBridge } from "../services/agent-bridge";
 import { AttachmentLimitError, extractMessageContext } from "../services/attachments";
 import { escapeHtml } from "../services/formatter";
-import { buildSessionRecap, type SessionSummary } from "../services/session-library";
-import { TelegramStreamConsumer } from "../services/streamer";
+import {
+  buildSessionRecap,
+  createDetachedWorkspace,
+  readLatestSessionCwd,
+  resolveTempRoot,
+  type ProjectInfo,
+  type SessionSummary,
+} from "../services/session-library";
+import { buildPagedReplyMarkup, TelegramStreamConsumer } from "../services/streamer";
 import type { TopicManager } from "../services/topics";
 import { authenticateUpdate, F } from "./middlewares";
 import type { TelegramClient } from "./telegram-client";
@@ -42,6 +50,8 @@ export class MessageHandler {
   private readonly modelCallbacks = new Map<string, string>();
   private readonly modelQueries = new Map<string, string>();
   private readonly sessionCallbacks = new Map<string, { kind: "import" | "resume"; value: string }>();
+  private readonly projectCallbacks = new Map<string, { cwd: string; label: string }>();
+  private readonly pagedReplies = new Map<string, { pages: string[] }>();
   private recentModels: string[] = [];
 
   constructor(
@@ -72,6 +82,18 @@ export class MessageHandler {
       this.sessionCallbacks.delete(oldest);
     }
     return key;
+  }
+
+  /** Store a paged reply's rendered pages and return the id used in `pgm:<id>:<page>`. */
+  private registerPagedReply(pages: string[]): string {
+    const id = randomBytes(6).toString("hex");
+    this.pagedReplies.set(id, { pages });
+    while (this.pagedReplies.size > 100) {
+      const oldest = this.pagedReplies.keys().next().value;
+      if (oldest === undefined) break;
+      this.pagedReplies.delete(oldest);
+    }
+    return id;
   }
 
   private isOwnerDm(chatId: number): boolean {
@@ -189,6 +211,11 @@ export class MessageHandler {
         case "/clear":
         case "/reset":
           await this.handleReset(message);
+          return;
+
+        case "/new-project":
+        case "/newproject":
+          await this.handleNewProject(message, args);
           return;
 
         case "/model":
@@ -315,23 +342,14 @@ export class MessageHandler {
         : { receiver_user_id: this.config.botOwnerId, callback_query_id: query.id };
 
     if (data === "cmd_new") {
-      const reset = await this.agentBridge.resetSession(chatId, threadId);
-      await this.client.answerCallbackQuery(query.id, {
-        text: reset ? "🧹 Контекст сессии очищен!" : "Сначала остановите активную задачу",
-        show_alert: !reset,
-      });
-      if (!reset) return;
-      let topicCreated = false;
-      if (this.config.enablePrivateTopics && chatId === this.config.botOwnerId) {
-        topicCreated = await this.createPrivateTopic(chatId);
-      }
-      await this.client.sendMessage(
+      await this.client.answerCallbackQuery(query.id);
+      await this.renderProjectPicker({
         chatId,
-        topicCreated
-          ? '<blockquote><b>✅ Контекст очищен.</b>\n🆕 Создан новый диалог — откройте его в списке тем (боковая панель).</blockquote>'
-          : '<blockquote><b>✅ Контекст сессии успешно очищен.</b>\nГотов к новым задачам с чистого листа. Вернуть прошлый диалог: <code>/resume</code>.</blockquote>',
-        { message_thread_id: threadId, parse_mode: "HTML" },
-      );
+        threadId,
+        page: 0,
+        editMessage: message,
+        replyToMessageId: message.message_id,
+      });
       return;
     }
 
@@ -468,18 +486,6 @@ export class MessageHandler {
       return;
     }
 
-    if (data === "retry") {
-      await this.client.answerCallbackQuery(query.id);
-      await this.handleRetry(ownerMessage);
-      return;
-    }
-
-    if (data === "reply_prompt") {
-      await this.client.answerCallbackQuery(query.id);
-      await this.handleReplyPrompt(ownerMessage);
-      return;
-    }
-
     if (data === "cmd_import") {
       await this.client.answerCallbackQuery(query.id);
       await this.handleImport(ownerMessage, "");
@@ -489,6 +495,28 @@ export class MessageHandler {
     if (data === "cmd_resume") {
       await this.client.answerCallbackQuery(query.id);
       await this.handleResume(ownerMessage, "");
+      return;
+    }
+
+    if (data.startsWith("pgm:")) {
+      const [, id, pageRaw] = data.split(":");
+      const entry = this.pagedReplies.get(id ?? "");
+      if (!entry) {
+        await this.client.answerCallbackQuery(query.id, {
+          text: "Сообщение устарело. Задайте вопрос заново.",
+          show_alert: true,
+        });
+        return;
+      }
+      const total = entry.pages.length;
+      const requested = Number(pageRaw);
+      const page = Math.min(
+        Math.max(0, Number.isFinite(requested) ? Math.trunc(requested) : 0),
+        total - 1,
+      );
+      await this.client.answerCallbackQuery(query.id);
+      const markup = buildPagedReplyMarkup(id!, page, total);
+      await this.editPickerMessage(chatId, message, entry.pages[page], markup);
       return;
     }
 
@@ -507,19 +535,65 @@ export class MessageHandler {
         }
         return;
       }
-      if (kind === "import" || kind === "resume") {
+      if (kind === "import" || kind === "resume" || kind === "project") {
         await this.client.answerCallbackQuery(query.id);
         const page = Number(value);
-        await this.renderSessionPicker({
-          kind,
-          chatId,
-          threadId,
-          page: Number.isFinite(page) ? page : 0,
-          editMessage: message,
+        const pageNumber = Number.isFinite(page) ? page : 0;
+        if (kind === "project") {
+          await this.renderProjectPicker({
+            chatId,
+            threadId,
+            page: pageNumber,
+            editMessage: message,
+          });
+        } else {
+          await this.renderSessionPicker({
+            kind,
+            chatId,
+            threadId,
+            page: pageNumber,
+            editMessage: message,
+          });
+        }
+        return;
+      }
+      await this.client.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data.startsWith("proj:")) {
+      const key = data.slice("proj:".length);
+      if (key === "detached") {
+        await this.client.answerCallbackQuery(query.id);
+        const started = await this.startNewConversation(ownerMessage, undefined, callbackEphemeral);
+        if (started) {
+          await this.editPickerMessage(
+            chatId,
+            message,
+            "<blockquote><b>📂 Detached</b> — временная папка</blockquote>",
+            { inline_keyboard: [] },
+          );
+        }
+        return;
+      }
+      const entry = this.projectCallbacks.get(key);
+      if (!entry) {
+        await this.client.answerCallbackQuery(query.id, {
+          text: "Меню проектов устарело. Откройте /new ещё раз.",
+          show_alert: true,
         });
         return;
       }
       await this.client.answerCallbackQuery(query.id);
+      const started = await this.startNewConversation(ownerMessage, entry.cwd, callbackEphemeral);
+      if (started) {
+        await this.editPickerMessage(
+          chatId,
+          message,
+          `<blockquote><b>✅ Проект выбран:</b> <code>${escapeHtml(entry.cwd)}</code></blockquote>`,
+          { inline_keyboard: [] },
+        );
+      }
       return;
     }
 
@@ -850,7 +924,8 @@ export class MessageHandler {
       '<b><tg-emoji emoji-id="5348202175875016422">📖</tg-emoji> Команды и руководство OMP Telegram Bot</b>',
       "",
       '<blockquote expandable><tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> <b>Управление сессией:</b>\n' +
-        "• <code>/new</code>, <code>/clear</code> — Очистить контекст диалога (текущий диалог уходит в архив)\n" +
+        "• <code>/new</code>, <code>/clear</code> — Новый диалог: выбор проекта (или Detached во временной папке); текущий уходит в архив\n" +
+        "• <code>/new-project &lt;путь&gt;</code> — Создать папку проекта (если нет) и начать новый диалог в ней\n" +
         "• <code>/import [id|путь]</code> — Форк локальной сессии OMP (оригинал не меняется) и продолжение здесь\n" +
         "• <code>/resume [номер|id]</code> — Вернуться к прошлому диалогу Telegram (список с пагинацией)\n" +
         "• <code>/status</code> — Статус активного процесса, токены и аптайм\n" +
@@ -877,33 +952,269 @@ export class MessageHandler {
   }
 
   private async handleReset(message: TelegramMessage): Promise<void> {
-    const reset = await this.agentBridge.resetSession(message.chat.id, message.message_thread_id);
-    if (reset && F.isPrivateChat(message) && this.config.enablePrivateTopics) {
-      const created = await this.createPrivateTopic(message.chat.id);
-      if (created) {
-        await this.client.sendMessage(
-          message.chat.id,
-          '<blockquote><b>✅ Контекст очищен.</b>\n🆕 Создан новый диалог — откройте его в списке тем (боковая панель).</blockquote>',
-          {
-            message_thread_id: message.message_thread_id,
-            reply_to_message_id: message.message_id,
-            parse_mode: "HTML",
-          },
+    await this.renderProjectPicker({
+      chatId: message.chat.id,
+      threadId: message.message_thread_id,
+      page: 0,
+      replyToMessageId: message.message_id,
+    });
+  }
+
+  /** Resolve a /new-project argument: supports ~ expansion, relative to the current project or home. */
+  private resolveNewProjectPath(raw: string, baseDir: string): string {
+    let value = raw.trim();
+    if (value === "~") value = os.homedir();
+    else if (value.startsWith("~/") || value.startsWith("~\\")) {
+      value = path.join(os.homedir(), value.slice(2));
+    }
+    return path.isAbsolute(value) ? path.normalize(value) : path.resolve(baseDir, value);
+  }
+
+  /** /new-project <path>: create the folder if missing and start a fresh session rooted there. */
+  private async handleNewProject(message: TelegramMessage, args: string): Promise<void> {
+    const chatId = message.chat.id;
+    const threadId = message.message_thread_id;
+    const raw = args.trim();
+    if (!raw) {
+      await this.client.sendMessage(
+        chatId,
+        "<blockquote><b>📁 Новый проект</b>\nИспользование: <code>/new-project &lt;путь&gt;</code>\nПример: <code>/new-project ~/oss/my-app</code> или <code>/new-project my-app</code> (относительно текущего проекта).</blockquote>",
+        { message_thread_id: threadId, reply_to_message_id: message.message_id, parse_mode: "HTML" },
+      );
+      return;
+    }
+
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
+      message.from?.id || this.config.botOwnerId,
+      message.from?.username,
+      threadId,
+    );
+    const baseDir = session.projectCwd || os.homedir();
+    const target = this.resolveNewProjectPath(raw, baseDir);
+
+    let existed = false;
+    try {
+      const stat = await fs.stat(target).catch(() => undefined);
+      if (stat && !stat.isDirectory()) {
+        throw new Error("путь существует, но это не папка");
+      }
+      existed = Boolean(stat?.isDirectory());
+      if (!existed) {
+        await fs.mkdir(target, { recursive: true, mode: 0o700 });
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      await this.client.sendMessage(
+        chatId,
+        `<blockquote><b>Не удалось создать проект:</b>\n<code>${escapeHtml(target)}</code>\n${escapeHtml(detail)}</blockquote>`,
+        { message_thread_id: threadId, reply_to_message_id: message.message_id, parse_mode: "HTML" },
+      );
+      return;
+    }
+
+    await this.startNewConversation(
+      message,
+      target,
+      undefined,
+      existed ? undefined : "Папка проекта создана.",
+    );
+  }
+
+  private registerProjectCallback(cwd: string, label: string): string {
+    const key = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
+    this.projectCallbacks.set(key, { cwd, label });
+    while (this.projectCallbacks.size > 500) {
+      const oldest = this.projectCallbacks.keys().next().value;
+      if (oldest === undefined) break;
+      this.projectCallbacks.delete(oldest);
+    }
+    return key;
+  }
+
+  /** Inline keyboard row of compact number buttons (1..N) for a numbered list. */
+  private buildNumberRow(callbacks: string[]): TelegramInlineKeyboardButton[] {
+    return callbacks.map((callback_data, index) => ({
+      text: String(index + 1),
+      callback_data,
+    }));
+  }
+
+  /** Compact pager row: ◀  page/total  ▶ (disabled indicator). */
+  private buildPickerNavRow(
+    prevCallback: string | null,
+    page: number,
+    totalPages: number,
+    nextCallback: string | null,
+  ): TelegramInlineKeyboardButton[] {
+    const nav: TelegramInlineKeyboardButton[] = [];
+    if (prevCallback) nav.push({ text: "◀", style: "primary", callback_data: prevCallback });
+    nav.push({ text: `${page + 1}/${totalPages}`, disabled: {} });
+    if (nextCallback) nav.push({ text: "▶", style: "primary", callback_data: nextCallback });
+    return nav;
+  }
+
+  private formatDateTime(date: Date): string {
+    const pad = (value: number) => String(value).padStart(2, "0");
+    return `${pad(date.getDate())}.${pad(date.getMonth() + 1)} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  private formatProjectLine(index: number, project: ProjectInfo): string {
+    return `${index + 1}. 📁 <b>${escapeHtml(project.name)}</b> — ${this.formatDateTime(project.lastUsed)} · ${project.sessionCount} сесс. · <code>${escapeHtml(project.cwd)}</code>`;
+  }
+
+  private formatSessionLine(index: number, summary: SessionSummary, icon: string, showProject: boolean): string {
+    const title = (summary.title || summary.id || "сессия").slice(0, 70);
+    const project =
+      showProject && summary.cwd
+        ? ` · <code>${escapeHtml(path.basename(summary.cwd) || summary.cwd)}</code>`
+        : "";
+    return `${index + 1}. ${icon} <b>${escapeHtml(title)}</b> — ${this.formatDateTime(summary.modified)} · ${summary.messageCount} сообщ.${project}`;
+  }
+
+  /** Paged project picker shown by /new: recent omp projects + Detached temp folder. */
+  private async renderProjectPicker(params: {
+    chatId: number;
+    threadId?: number;
+    page: number;
+    editMessage?: TelegramMessage;
+    replyToMessageId?: number;
+  }): Promise<void> {
+    const { chatId, threadId } = params;
+    const projects = await this.agentBridge.listProjects();
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
+      this.config.botOwnerId,
+      undefined,
+      threadId,
+    );
+
+    const send = async (text: string, markup?: TelegramInlineKeyboardMarkup): Promise<void> => {
+      if (params.editMessage) {
+        const edited = await this.editPickerMessage(chatId, params.editMessage, text, markup);
+        if (edited) return;
+      }
+      await this.sendPickerMessage(chatId, threadId, text, markup, params.replyToMessageId);
+    };
+
+    const total = projects.length;
+    const totalPages = Math.max(1, Math.ceil(total / SESSION_PICKER_PAGE_SIZE));
+    const page = Math.min(
+      Math.max(0, Number.isFinite(params.page) ? Math.trunc(params.page) : 0),
+      totalPages - 1,
+    );
+    const pageItems = projects.slice(
+      page * SESSION_PICKER_PAGE_SIZE,
+      (page + 1) * SESSION_PICKER_PAGE_SIZE,
+    );
+
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [];
+    if (pageItems.length > 0) {
+      rows.push(
+        this.buildNumberRow(
+          pageItems.map((project) => `proj:${this.registerProjectCallback(project.cwd, project.name)}`),
+        ),
+      );
+    }
+    if (totalPages > 1) {
+      rows.push(
+        this.buildPickerNavRow(
+          page > 0 ? `pg:project:${page - 1}` : null,
+          page,
+          totalPages,
+          page < totalPages - 1 ? `pg:project:${page + 1}` : null,
+        ),
+      );
+    }
+    rows.push([{ text: "📂 Detached — временная папка", callback_data: "proj:detached" }]);
+    rows.push([{ text: "✖️ Закрыть", style: "danger", callback_data: "pg:close" }]);
+
+    const current = session.projectCwd
+      ? `Текущий проект: <code>${escapeHtml(session.projectCwd)}</code>`
+      : "Текущий проект: воркспейс чата";
+    const pageLabel = totalPages > 1 ? ` · Страница ${page + 1}/${totalPages}` : "";
+    const lines = pageItems.map((project, index) => this.formatProjectLine(index, project));
+    if (lines.length === 0) {
+      lines.push("<i>Проектов в истории omp не найдено — доступен только Detached.</i>");
+    }
+    const text = [
+      "<b>📁 Новый диалог — выберите проект</b>",
+      `<i>${current}${pageLabel}</i>`,
+      "",
+      ...lines,
+      "",
+      `<blockquote>Нажмите номер: проект из истории omp (сначала недавние) или <b>Detached</b> — временная папка <code>${escapeHtml(resolveTempRoot())}</code>. Текущий диалог уйдёт в архив (<code>/resume</code>).</blockquote>`,
+    ].join("\n");
+
+    await send(text, { inline_keyboard: rows });
+  }
+
+  /** Start a fresh conversation rooted at the chosen project (or a detached temp dir). */
+  private async startNewConversation(
+    message: TelegramMessage,
+    cwd: string | undefined,
+    ephemeral?: EphemeralMessageParameters,
+    note?: string,
+  ): Promise<boolean> {
+    const chatId = message.chat.id;
+    const threadId = message.message_thread_id;
+    const reset = await this.agentBridge.resetSession(chatId, threadId);
+    const replyOptions = {
+      message_thread_id: threadId,
+      parse_mode: "HTML" as const,
+      ...(ephemeral
+        ? { ephemeral_message_parameters: ephemeral }
+        : { reply_to_message_id: message.message_id }),
+    };
+    if (!reset) {
+      await this.client.sendMessage(
+        chatId,
+        "<blockquote><b>Сессия занята.</b> Сначала остановите задачу командой <code>/cancel</code>.</blockquote>",
+        replyOptions,
+      );
+      return false;
+    }
+
+    const projectCwd = cwd ?? (await createDetachedWorkspace());
+    const projectLine = `<code>${escapeHtml(projectCwd)}</code>`;
+
+    if (this.config.enablePrivateTopics && F.isPrivateChat(message)) {
+      const topicThreadId = await this.createPrivateTopic(chatId);
+      if (topicThreadId !== undefined) {
+        const topicSession = await this.agentBridge.getOrCreateSession(
+          chatId,
+          this.config.botOwnerId,
+          undefined,
+          topicThreadId,
         );
-        return;
+        topicSession.projectCwd = projectCwd;
+        await this.client.sendMessage(
+          chatId,
+          `<b>🆕 Новый диалог</b>\n📁 Проект: ${projectLine}\n${note ? `<i>${escapeHtml(note)}</i>\n` : ""}<i>Напишите первый запрос в этой теме.</i>`,
+          { message_thread_id: topicThreadId, parse_mode: "HTML" },
+        );
+        await this.client.sendMessage(
+          chatId,
+          "<blockquote><b>✅ Новый диалог создан.</b>\n🆕 Откройте тему в списке тем (боковая панель).</blockquote>",
+          replyOptions,
+        );
+        return true;
       }
     }
-    await this.client.sendMessage(
-      message.chat.id,
-      reset
-        ? '<blockquote><b>✅ Контекст сессии очищен!</b>\nИстория диалога сброшена, готов к новым задачам. Вернуть прошлый диалог можно командой <code>/resume</code>.</blockquote>'
-        : '<blockquote><b>Сессия занята.</b> Сначала остановите задачу командой <code>/cancel</code>, затем повторите сброс.</blockquote>',
-      {
-        message_thread_id: message.message_thread_id,
-        reply_to_message_id: message.message_id,
-        parse_mode: "HTML",
-      },
+
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
+      message.from?.id || this.config.botOwnerId,
+      message.from?.username,
+      threadId,
     );
+    session.projectCwd = projectCwd;
+    await this.client.sendMessage(
+      chatId,
+      `<blockquote><b>✅ Новый диалог.</b>\n📁 Проект: ${projectLine}\n${note ? `<i>${escapeHtml(note)}</i>\n` : ""}<i>Напишите первый запрос — контекст начнётся с чистого листа.</i></blockquote>`,
+      replyOptions,
+    );
+    return true;
   }
 
   private async handleKeyboard(message: TelegramMessage, show: boolean): Promise<void> {
@@ -935,24 +1246,19 @@ export class MessageHandler {
   }
 
   /** Create a new forum topic in the private chat with the bot (topics mode). */
-  private async createPrivateTopic(chatId: number): Promise<boolean> {
+  private async createPrivateTopic(chatId: number): Promise<number | undefined> {
     const now = new Date();
     const pad = (value: number) => String(value).padStart(2, "0");
     const name = `Диалог ${pad(now.getDate())}.${pad(now.getMonth() + 1)} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
     try {
       const topic = await this.client.createForumTopic(chatId, name);
-      await this.client.sendMessage(
-        chatId,
-        `<b>🆕 ${escapeHtml(name)}</b>\n<i>Отправьте первый запрос в этой теме — у неё отдельный контекст.</i>`,
-        { message_thread_id: topic.message_thread_id, parse_mode: "HTML" },
-      );
-      return true;
+      return topic.message_thread_id;
     } catch (err) {
       console.error(
         "Failed to create private topic:",
         err instanceof Error ? err.message : String(err),
       );
-      return false;
+      return undefined;
     }
   }
 
@@ -966,17 +1272,6 @@ export class MessageHandler {
     const userId = message.from?.id || 0;
     const username = message.from?.username;
     const session = await this.agentBridge.getOrCreateSession(chatId, userId, username, threadId);
-    session.lastPrompt = promptText;
-
-    const replyMarkup: TelegramInlineKeyboardMarkup = {
-      inline_keyboard: [
-        [
-          { text: "🔁 Повторить", callback_data: "retry" },
-          { text: "↩️ Ответить", callback_data: "reply_prompt" },
-          { text: "📊 Статус", callback_data: "cmd_status" },
-        ],
-      ],
-    };
 
     const streamer = new TelegramStreamConsumer({
       chatId,
@@ -990,11 +1285,21 @@ export class MessageHandler {
       isPrivateChat,
       useDrafts: this.config.enableDrafts,
       useRichMessages: this.config.enableRichMessages,
-      finalReplyMarkup: replyMarkup,
+      registerPagedMessage: (pages) => this.registerPagedReply(pages),
     });
 
     try {
-      await this.agentBridge.executePrompt(chatId, userId, username, promptText, streamer, threadId);
+      // omp's advisor runtime enforces its own follow-up turns for concern/blocker
+      // notes (advisor.continueSeverity) within this process; the streamer simply
+      // renders the notes and accumulates the continued turn into this reply.
+      await this.agentBridge.executePrompt(
+        chatId,
+        userId,
+        username,
+        promptText,
+        streamer,
+        threadId,
+      );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       await this.client.sendMessage(
@@ -1007,53 +1312,6 @@ export class MessageHandler {
         },
       );
     }
-  }
-
-  private async handleRetry(ownerMessage: TelegramMessage): Promise<void> {
-    const chatId = ownerMessage.chat.id;
-    const threadId = ownerMessage.message_thread_id;
-    const session = await this.agentBridge.getOrCreateSession(
-      chatId,
-      ownerMessage.from?.id || this.config.botOwnerId,
-      ownerMessage.from?.username,
-      threadId,
-    );
-    if (session.isRunning) {
-      await this.client.sendMessage(
-        chatId,
-        "<blockquote><b>Агент ещё выполняет задачу.</b> Дождитесь ответа или нажмите ⏹ Стоп.</blockquote>",
-        { message_thread_id: threadId, parse_mode: "HTML" },
-      );
-      return;
-    }
-    if (!session.lastPrompt) {
-      await this.client.sendMessage(
-        chatId,
-        "<blockquote><i>Нет последнего запроса для повтора.</i></blockquote>",
-        { message_thread_id: threadId, parse_mode: "HTML" },
-      );
-      return;
-    }
-    await this.runAgentPrompt(
-      chatId,
-      threadId,
-      ownerMessage,
-      session.lastPrompt,
-      chatId === this.config.botOwnerId,
-    );
-  }
-
-  private async handleReplyPrompt(ownerMessage: TelegramMessage): Promise<void> {
-    await this.client.sendMessage(
-      ownerMessage.chat.id,
-      "✍️ <i>Напишите уточнение ответом на это сообщение.</i>",
-      {
-        message_thread_id: ownerMessage.message_thread_id,
-        reply_to_message_id: ownerMessage.message_id,
-        parse_mode: "HTML",
-        reply_markup: { force_reply: true, selective: true, input_field_placeholder: "Уточнение…" },
-      },
-    );
   }
 
   private rememberRecentModel(selector: string): void {
@@ -1157,13 +1415,14 @@ export class MessageHandler {
     };
 
     const header = [
-      `<blockquote><b>Текущая модель:</b> <code>${escapeHtml(session.model || "OMP Default")}</code>\n` +
-        `Найдено: <b>${total}</b>${query ? ` по запросу <code>${escapeHtml(query)}</code>` : ""}</blockquote>`,
+      "<b>🎯 Модель</b>",
+      `<i>Текущая:</i> <code>${escapeHtml(session.model || "OMP Default")}</code>`,
+      `<i>Найдено: <b>${total}</b>${query ? ` по запросу <code>${escapeHtml(query)}</code>` : ""} · Страница ${page + 1}/${totalPages}</i>`,
     ];
 
     if (total === 0) {
       await send(
-        [...header, "", `Ничего не найдено. Уточните запрос: <code>/model ${escapeHtml(query)}</code>`].join(
+        [...header, "", `<i>Ничего не найдено. Уточните запрос: <code>/model ${escapeHtml(query)}</code></i>`].join(
           "\n",
         ),
       );
@@ -1171,42 +1430,43 @@ export class MessageHandler {
     }
 
     const pageItems = found.slice(page * MODEL_PICKER_PAGE_SIZE, (page + 1) * MODEL_PICKER_PAGE_SIZE);
-    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = pageItems.map((model) => [
-      {
-        text: `${model.selector === session.model ? "✓" : this.recentModels.includes(model.selector) ? "★" : model.reasoning ? "🧠" : "⚡"} ${model.name}`.slice(
-          0,
-          60,
-        ),
-        callback_data: `model:${this.registerModelCallback(model.selector)}`,
-      },
-    ]);
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [
+      this.buildNumberRow(
+        pageItems.map((model) => `model:${this.registerModelCallback(model.selector)}`),
+      ),
+    ];
 
     if (totalPages > 1) {
       const queryKey = this.registerModelQuery(query);
-      const navRow: TelegramInlineKeyboardButton[] = [];
-      if (page > 0) {
-        navRow.push({
-          text: "◀ Назад",
-          style: "primary",
-          callback_data: `mpg:${queryKey}:${page - 1}`,
-        });
-      }
-      navRow.push({ text: `${page + 1}/${totalPages}`, disabled: {} });
-      if (page < totalPages - 1) {
-        navRow.push({
-          text: "Вперёд ▶",
-          style: "primary",
-          callback_data: `mpg:${queryKey}:${page + 1}`,
-        });
-      }
-      rows.push(navRow);
+      rows.push(
+        this.buildPickerNavRow(
+          page > 0 ? `mpg:${queryKey}:${page - 1}` : null,
+          page,
+          totalPages,
+          page < totalPages - 1 ? `mpg:${queryKey}:${page + 1}` : null,
+        ),
+      );
     }
     rows.push([{ text: "✖️ Закрыть", style: "danger", callback_data: "pg:close" }]);
+
+    const lines = pageItems.map((model, index) => {
+      const mark =
+        model.selector === session.model
+          ? "✓"
+          : this.recentModels.includes(model.selector)
+            ? "★"
+            : model.reasoning
+              ? "🧠"
+              : "⚡";
+      return `${index + 1}. ${mark} <b>${escapeHtml(model.name)}</b> · <code>${escapeHtml(model.selector)}</code>`;
+    });
 
     const text = [
       ...header,
       "",
-      '<i>Выберите модель. Поиск: <code>/model &lt;часть названия&gt;</code> (например <code>/model deepseek</code>).</i>',
+      ...lines,
+      "",
+      '<i>Нажмите номер модели. Поиск: <code>/model &lt;часть названия&gt;</code> (например <code>/model deepseek</code>).</i>',
     ].join("\n");
 
     await send(text, { inline_keyboard: rows });
@@ -1440,6 +1700,7 @@ export class MessageHandler {
         `• <tg-emoji emoji-id="5350809706354993830">💸</tg-emoji> <b>Токены:</b> <code>${session.totalTokens.toLocaleString()}</code>\n` +
         `• <tg-emoji emoji-id="5350809706354993830">💸</tg-emoji> <b>Затраты:</b> <code>$${session.totalCost.toFixed(4)}</code>\n` +
         `• <tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> <b>Аптайм:</b> <code>${mins}м ${secs}с</code>\n` +
+        `• <tg-emoji emoji-id="5348222744473398688">📁</tg-emoji> <b>Проект:</b> <code>${escapeHtml(session.projectCwd || "воркспейс чата")}</code>\n` +
         `• <tg-emoji emoji-id="5348222744473398688">📁</tg-emoji> <b>Воркспейс:</b> <code>${escapeHtml(session.workspaceDir)}</code></blockquote>`,
     ].join("\n");
 
@@ -1514,19 +1775,37 @@ export class MessageHandler {
     });
   }
 
-  private formatSessionLabel(summary: SessionSummary): string {
-    const title = summary.title || summary.firstUserMessage || summary.id;
-    const project = summary.cwd ? path.basename(summary.cwd) : "";
-    const d = summary.modified;
-    const pad = (value: number) => String(value).padStart(2, "0");
-    const date = `${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    const parts = [title.slice(0, 36)];
-    if (project) parts.push(project);
-    parts.push(date);
-    return parts.join(" · ").slice(0, 60);
+  /** Sessions of the current project: all local omp sessions + archived bot dialogs. */
+  private async collectResumeEntries(
+    session: { projectCwd?: string; sessionDir: string; workspaceDir: string },
+    chatId: number,
+    threadId: number | undefined,
+  ): Promise<{
+    projectCwd: string;
+    entries: Array<{ kind: "import" | "resume"; value: string; summary: SessionSummary }>;
+  }> {
+    const projectCwd =
+      session.projectCwd ||
+      (await readLatestSessionCwd(session.sessionDir)) ||
+      session.workspaceDir;
+    const [local, archived] = await Promise.all([
+      this.agentBridge.listProjectSessions(projectCwd, 100),
+      this.agentBridge.listArchivedSessions(chatId, threadId),
+    ]);
+
+    const entries: Array<{ kind: "import" | "resume"; value: string; summary: SessionSummary }> =
+      local.map((summary) => ({ kind: "import" as const, value: summary.path, summary }));
+    const resolvedProject = path.resolve(projectCwd);
+    for (const entry of archived) {
+      const cwd = path.resolve(entry.summary.cwd || session.workspaceDir);
+      if (cwd !== resolvedProject) continue;
+      entries.push({ kind: "resume" as const, value: entry.archiveId, summary: entry.summary });
+    }
+    entries.sort((a, b) => b.summary.modified.getTime() - a.summary.modified.getTime());
+    return { projectCwd, entries };
   }
 
-  /** Render a paged inline-keyboard picker for archived or local sessions. */
+  /** Paged picker: /resume lists sessions of the current project; /import lists all local sessions. */
   private async renderSessionPicker(params: {
     kind: "import" | "resume";
     chatId: number;
@@ -1535,91 +1814,88 @@ export class MessageHandler {
     editMessage?: TelegramMessage;
     replyToMessageId?: number;
   }): Promise<void> {
-    const { kind, chatId, threadId } = params;
-    const items: Array<{ label: string; value: string }> = [];
+    const { chatId, threadId, kind } = params;
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
+      this.config.botOwnerId,
+      undefined,
+      threadId,
+    );
 
-    if (kind === "resume") {
-      const archived = await this.agentBridge.listArchivedSessions(chatId, threadId);
-      for (const entry of archived) {
-        items.push({ label: this.formatSessionLabel(entry.summary), value: entry.archiveId });
-      }
+    let projectCwd = session.projectCwd || session.workspaceDir;
+    let entries: Array<{ kind: "import" | "resume"; value: string; summary: SessionSummary }>;
+
+    if (kind === "import") {
+      const local = await this.agentBridge.listLocalSessions(100);
+      entries = local.map((summary) => ({ kind: "import" as const, value: summary.path, summary }));
     } else {
-      const sessions = await this.agentBridge.listLocalSessions(200);
-      for (const session of sessions) {
-        items.push({ label: this.formatSessionLabel(session), value: session.path });
-      }
+      const collected = await this.collectResumeEntries(session, chatId, threadId);
+      projectCwd = collected.projectCwd;
+      entries = collected.entries;
     }
 
-    const send = async (text: string, replyMarkup?: TelegramInlineKeyboardMarkup): Promise<void> => {
+    const send = async (text: string, markup?: TelegramInlineKeyboardMarkup): Promise<void> => {
       if (params.editMessage) {
-        const edited = await this.editPickerMessage(chatId, params.editMessage, text, replyMarkup);
+        const edited = await this.editPickerMessage(chatId, params.editMessage, text, markup);
         if (edited) return;
       }
-      await this.sendPickerMessage(chatId, threadId, text, replyMarkup, params.replyToMessageId);
+      await this.sendPickerMessage(chatId, threadId, text, markup, params.replyToMessageId);
     };
 
-    if (items.length === 0) {
-      await send(
-        kind === "resume"
-          ? '<blockquote><tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> Прошлых диалогов пока нет.\nКоманда <code>/new</code> архивирует текущий диалог, после чего его можно вернуть через <code>/resume</code>.</blockquote>'
-          : '<blockquote><tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> Локальные сессии OMP не найдены.</blockquote>',
-      );
-      return;
-    }
-
-    const totalPages = Math.max(1, Math.ceil(items.length / SESSION_PICKER_PAGE_SIZE));
-    const requestedPage = Number.isFinite(params.page) ? Math.trunc(params.page) : 0;
-    const page = Math.min(Math.max(0, requestedPage), totalPages - 1);
-    const pageItems = items.slice(
+    const total = entries.length;
+    const totalPages = Math.max(1, Math.ceil(total / SESSION_PICKER_PAGE_SIZE));
+    const page = Math.min(
+      Math.max(0, Number.isFinite(params.page) ? Math.trunc(params.page) : 0),
+      totalPages - 1,
+    );
+    const pageItems = entries.slice(
       page * SESSION_PICKER_PAGE_SIZE,
       (page + 1) * SESSION_PICKER_PAGE_SIZE,
     );
 
-    const icon = kind === "resume" ? "🕘" : "📥";
-    const title =
-      kind === "resume"
-        ? '<b><tg-emoji emoji-id="6136257464133228971">🦋</tg-emoji> Прошлые диалоги Telegram</b>'
-        : '<b><tg-emoji emoji-id="5348222744473398688">📁</tg-emoji> Локальные сессии OMP</b>';
-    const hint =
-      kind === "resume"
-        ? "Выберите диалог, чтобы вернуться к нему. Текущий диалог будет сохранён в архиве."
-        : "Выберите сессию — omp сделает форк в этот чат (оригинальная сессия не изменяется). Текущий диалог будет сохранён в архиве.";
+    if (total === 0) {
+      await send(
+        kind === "resume"
+          ? `<blockquote><b>🕘 Сессии проекта</b>\n<code>${escapeHtml(projectCwd)}</code></blockquote>\n\n<i>В этом проекте ещё нет сессий omp. Выберите другой проект: <code>/new</code></i>`
+          : "<blockquote><b>📥 Локальные сессии OMP</b></blockquote>\n\n<i>Локальных сессий omp не найдено.</i>",
+      );
+      return;
+    }
 
-    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = pageItems.map((item) => [
-      {
-        text: `${icon} ${item.label}`,
-        callback_data: `sess:${kind}:${this.registerSessionCallback(kind, item.value)}`,
-      },
-    ]);
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [
+      this.buildNumberRow(
+        pageItems.map(
+          (entry) => `sess:${entry.kind}:${this.registerSessionCallback(entry.kind, entry.value)}`,
+        ),
+      ),
+    ];
 
     if (totalPages > 1) {
-      const navRow: TelegramInlineKeyboardButton[] = [];
-      if (page > 0) {
-        navRow.push({
-          text: "◀ Назад",
-          style: "primary",
-          callback_data: `pg:${kind}:${page - 1}`,
-        });
-      }
-      navRow.push({ text: `${page + 1}/${totalPages}`, disabled: {} });
-      if (page < totalPages - 1) {
-        navRow.push({
-          text: "Вперёд ▶",
-          style: "primary",
-          callback_data: `pg:${kind}:${page + 1}`,
-        });
-      }
-      rows.push(navRow);
+      rows.push(
+        this.buildPickerNavRow(
+          page > 0 ? `pg:${kind}:${page - 1}` : null,
+          page,
+          totalPages,
+          page < totalPages - 1 ? `pg:${kind}:${page + 1}` : null,
+        ),
+      );
     }
     rows.push([{ text: "✖️ Закрыть", style: "danger", callback_data: "pg:close" }]);
 
-    const text = [
-      title,
-      `<i>Страница ${page + 1}/${totalPages} · всего ${items.length}</i>`,
-      "",
-      `<blockquote>${hint}</blockquote>`,
-    ].join("\n");
+    const pageLabel = `Страница ${page + 1}/${totalPages}`;
+    const header =
+      kind === "resume"
+        ? `<b>🕘 Сессии проекта</b>\n<code>${escapeHtml(projectCwd)}</code>\n<i>Всего: ${total} · ${pageLabel}</i>`
+        : `<b>📥 Локальные сессии OMP</b>\n<i>Всего: ${total} · ${pageLabel}</i>`;
+    const lines = pageItems.map((entry, index) =>
+      this.formatSessionLine(index, entry.summary, entry.kind === "resume" ? "🗄" : "📄", kind === "import"),
+    );
+    const hint =
+      kind === "resume"
+        ? "Нажмите номер: 📄 — продолжить сессию omp (через <code>--fork</code>, оригинал не меняется), 🗄 — вернуть прошлый диалог бота."
+        : "Нажмите номер, чтобы продолжить локальную сессию omp (через <code>--fork</code>).";
 
+    const text = [header, "", ...lines, "", `<i>${hint}</i>`].join("\n");
     await send(text, { inline_keyboard: rows });
   }
 
@@ -1658,21 +1934,27 @@ export class MessageHandler {
     const query = args.trim();
 
     if (query) {
-      const archived = await this.agentBridge.listArchivedSessions(chatId, threadId);
+      const session = await this.agentBridge.getOrCreateSession(
+        chatId,
+        message.from?.id || this.config.botOwnerId,
+        message.from?.username,
+        threadId,
+      );
+      const { entries } = await this.collectResumeEntries(session, chatId, threadId);
       const byIndex = Number(query);
       const match =
-        Number.isSafeInteger(byIndex) && byIndex >= 1 && byIndex <= archived.length
-          ? archived[byIndex - 1]
-          : archived.find(
+        Number.isSafeInteger(byIndex) && byIndex >= 1 && byIndex <= entries.length
+          ? entries[byIndex - 1]
+          : entries.find(
               (entry) =>
-                entry.archiveId === query ||
-                entry.archiveId.startsWith(query) ||
+                entry.value === query ||
+                entry.value.startsWith(query) ||
                 entry.summary.id.startsWith(query),
             );
       if (!match) {
         await this.client.sendMessage(
           chatId,
-          `<blockquote><b>Прошлый диалог не найден:</b> <code>${escapeHtml(query)}</code>\nОткройте список командой <code>/resume</code>.</blockquote>`,
+          `<blockquote><b>Сессия не найдена:</b> <code>${escapeHtml(query)}</code>\nОткройте список командой <code>/resume</code>.</blockquote>`,
           {
             message_thread_id: threadId,
             reply_to_message_id: message.message_id,
@@ -1681,7 +1963,11 @@ export class MessageHandler {
         );
         return;
       }
-      await this.performResume(message, match.archiveId);
+      if (match.kind === "resume") {
+        await this.performResume(message, match.value);
+      } else {
+        await this.performImport(message, match.value);
+      }
       return;
     }
 

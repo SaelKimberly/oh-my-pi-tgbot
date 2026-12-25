@@ -22,6 +22,13 @@ describe("Telegram Formatter & Markdown Converter", () => {
     expect(mdToTelegramHtml("Answer\n\n<footer>⏱ 1.2s</footer>")).toContain("&lt;footer&gt;");
   });
 
+  test("mdToRichHtml keeps blockquote cite credits while standard HTML escapes cite", async () => {
+    const { mdToRichHtml } = await import("../src/services/formatter");
+    const note = "<blockquote>⛔ <b>Advisor · blocker</b>\nBroken<cite>⛔ blocker</cite></blockquote>";
+    expect(mdToRichHtml(note)).toContain("<cite>⛔ blocker</cite>");
+    expect(mdToTelegramHtml(note)).toContain("&lt;cite&gt;");
+  });
+
   test("stripCustomEmoji falls back to plain emoji text", () => {
     expect(
       stripCustomEmoji('Hi <tg-emoji emoji-id="123">✨</tg-emoji> <b>x</b> <tg-emoji emoji-id="456"/>'),

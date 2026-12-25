@@ -9,6 +9,7 @@
  */
 
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { escapeHtml, tgTime } from "./formatter";
 
@@ -207,6 +208,159 @@ export async function listLocalSessions(localSessionsRoot: string, limit = 10): 
     if (summary) results.push(summary);
   }
   return results;
+}
+
+/** Encode a project cwd the same way omp names its per-project session dirs. */
+export function encodeSessionDirName(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  const home = os.homedir();
+  const relHome = path.relative(home, resolved);
+  if (relHome === "" || (!relHome.startsWith("..") && !path.isAbsolute(relHome))) {
+    const encoded = relHome.replace(/[/\\:]/g, "-");
+    return encoded ? `-${encoded}` : "-";
+  }
+  const tmpRoot = os.tmpdir();
+  const relTmp = path.relative(tmpRoot, resolved);
+  if (relTmp === "" || (!relTmp.startsWith("..") && !path.isAbsolute(relTmp))) {
+    return relTmp === "" ? "-tmp" : `-tmp-${relTmp.replace(/[/\\:]/g, "-")}`;
+  }
+  return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+/**
+ * List local omp sessions that belong to one project folder (all sessions in
+ * that project's omp session directory, newest first).
+ */
+export async function listProjectSessions(
+  ompSessionsRoot: string,
+  cwd: string,
+  limit = 100,
+): Promise<SessionSummary[]> {
+  const dir = path.join(ompSessionsRoot, encodeSessionDirName(cwd));
+  let names: string[];
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return [];
+  }
+
+  const stats = await Promise.all(
+    names
+      .filter((name) => name.endsWith(".jsonl"))
+      .map(async (name) => {
+        const full = path.join(dir, name);
+        const stat = await fs.stat(full).catch(() => undefined);
+        return stat?.isFile() ? { path: full, mtimeMs: stat.mtimeMs } : undefined;
+      }),
+  );
+  const candidates = stats
+    .filter((entry): entry is { path: string; mtimeMs: number } => Boolean(entry))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, limit);
+
+  const summaries = await Promise.all(candidates.map((entry) => readSessionSummary(entry.path)));
+  return summaries.filter((summary): summary is SessionSummary => Boolean(summary));
+}
+
+/** Read the cwd recorded in the newest omp session file inside a session dir. */
+export async function readLatestSessionCwd(sessionDir: string): Promise<string | undefined> {
+  let names: string[];
+  try {
+    names = await fs.readdir(sessionDir);
+  } catch {
+    return undefined;
+  }
+  let newest: { path: string; mtimeMs: number } | undefined;
+  for (const name of names) {
+    if (!name.endsWith(".jsonl")) continue;
+    const full = path.join(sessionDir, name);
+    const stat = await fs.stat(full).catch(() => undefined);
+    if (!stat?.isFile()) continue;
+    if (!newest || stat.mtimeMs > newest.mtimeMs) newest = { path: full, mtimeMs: stat.mtimeMs };
+  }
+  if (!newest) return undefined;
+  const summary = await readSessionSummary(newest.path);
+  return summary?.cwd || undefined;
+}
+
+export interface ProjectInfo {
+  cwd: string;
+  name: string;
+  lastUsed: Date;
+  sessionCount: number;
+}
+
+/**
+ * List existing project folders where omp was used locally (derived from the
+ * recorded `cwd` of sessions under `~/.omp/agent/sessions/<project>/`), most
+ * recently used first.
+ */
+export async function listProjects(ompSessionsRoot: string): Promise<ProjectInfo[]> {
+  let projectDirs: string[];
+  try {
+    const entries = await fs.readdir(ompSessionsRoot, { withFileTypes: true });
+    projectDirs = entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(ompSessionsRoot, entry.name));
+  } catch {
+    return [];
+  }
+
+  const projects: ProjectInfo[] = [];
+  for (const dir of projectDirs) {
+    let names: string[];
+    try {
+      names = await fs.readdir(dir);
+    } catch {
+      continue;
+    }
+    const sessionFiles = names.filter((name) => name.endsWith(".jsonl"));
+    if (sessionFiles.length === 0) continue;
+
+    let newest: { path: string; mtimeMs: number } | undefined;
+    for (const name of sessionFiles) {
+      const full = path.join(dir, name);
+      const stat = await fs.stat(full).catch(() => undefined);
+      if (!stat?.isFile()) continue;
+      if (!newest || stat.mtimeMs > newest.mtimeMs) newest = { path: full, mtimeMs: stat.mtimeMs };
+    }
+    if (!newest) continue;
+
+    const summary = await readSessionSummary(newest.path);
+    const cwd = summary?.cwd?.trim();
+    if (!cwd) continue;
+    const stat = await fs.stat(cwd).catch(() => undefined);
+    if (!stat?.isDirectory()) continue;
+
+    projects.push({
+      cwd,
+      name: path.basename(cwd) || cwd,
+      lastUsed: new Date(newest.mtimeMs),
+      sessionCount: sessionFiles.length,
+    });
+  }
+
+  projects.sort((a, b) => b.lastUsed.getTime() - a.lastUsed.getTime());
+  return projects;
+}
+
+/** Root folder for detached (temporary) sessions. */
+export function resolveTempRoot(): string {
+  if (process.platform === "win32") {
+    return process.env.TEMP || process.env.TMP || os.tmpdir();
+  }
+  return "/tmp";
+}
+
+/** Create a unique temporary workspace directory for a detached session. */
+export async function createDetachedWorkspace(): Promise<string> {
+  const root = resolveTempRoot();
+  const dir = path.join(
+    root,
+    `omp-tg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  return dir;
 }
 
 /**

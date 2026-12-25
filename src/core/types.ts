@@ -316,7 +316,8 @@ export interface ChatSessionState {
   lastThinkingConfigured?: string;
   pendingForkPath?: string;
   pendingForkCwd?: string;
-  lastPrompt?: string;
+  /** Project root chosen for this conversation (empty => chat workspace / detached). */
+  projectCwd?: string;
   currentProcessAbortController?: AbortController;
 }
 

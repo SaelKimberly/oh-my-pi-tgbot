@@ -8,6 +8,7 @@ describe("Owner command registry", () => {
     const commands = OWNER_COMMANDS.map((command) => command.command);
     expect(commands).toContain("start");
     expect(commands).toContain("new");
+    expect(commands).toContain("newproject");
     expect(commands).toContain("model");
     expect(commands).toContain("thinking");
     expect(commands).toContain("mode");
