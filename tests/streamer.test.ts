@@ -31,7 +31,7 @@ function makeStreamer() {
 }
 
 describe("Streamer block activity strip", () => {
-  test("collapses thinking, tool and code blocks into a top-line emoji strip", async () => {
+  test("collapses thinking, tool and code blocks into an activity drawer above the answer", async () => {
     const { streamer, sent } = makeStreamer();
     streamer.recordBlock("🧠");
     streamer.onToolStart("bash", { command: "ls" }, "bash: ls");
@@ -41,7 +41,9 @@ describe("Streamer block activity strip", () => {
     await streamer.finalize();
 
     expect(sent).toHaveLength(1);
-    expect(sent[0].text.startsWith("🧠💻📄\n\n")).toBe(true);
+    expect(sent[0].text.startsWith(
+      "<blockquote expandable>⚙️ <b>Ход работы</b> · 3 шага\n🧠💻📄</blockquote>\n\n",
+    )).toBe(true);
     expect(sent[0].text).toContain("Done");
   });
 
@@ -62,7 +64,9 @@ describe("Streamer block activity strip", () => {
     streamer.onTextDelta("Done");
 
     await streamer.finalize();
-    expect(sent[0].text.startsWith("📖✏️📝🔍🌐🤖🔧\n\n")).toBe(true);
+    expect(sent[0].text.startsWith(
+      "<blockquote expandable>⚙️ <b>Ход работы</b> · 7 шагов\n📖✏️📝🔍🌐🤖🔧</blockquote>\n\n",
+    )).toBe(true);
   });
 
   test("keeps only the latest 10 emojis and prefixes the hidden count", async () => {
@@ -74,7 +78,9 @@ describe("Streamer block activity strip", () => {
 
     await streamer.finalize();
 
-    expect(sent[0].text.startsWith("[+3] 🐚🧠🐚🧠🐚🧠🐚🧠🐚🧠\n\n")).toBe(true);
+    expect(sent[0].text.startsWith(
+      "<blockquote expandable>⚙️ <b>Ход работы</b> · 13 шагов\n[+3] 🐚🧠🐚🧠🐚🧠🐚🧠🐚🧠</blockquote>\n\n",
+    )).toBe(true);
     expect(sent[0].text).toContain("Final answer");
   });
 
@@ -139,7 +145,9 @@ describe("Draft streaming, rich final and action bars", () => {
 
     expect(rich).toHaveLength(1);
     expect(rich[0].html).toContain("<table bordered striped compact>");
-    expect(rich[0].html).toContain("🧠");
+    expect(rich[0].html).toContain(
+      "<details><summary>⚙️ Ход работы · 1 шаг</summary>🧠</details>",
+    );
     expect(rich[0].html).toContain("<p>Answer</p>");
     const markup = rich[0].options?.reply_markup as {
       inline_keyboard: Array<Array<{ callback_data?: string }>>;

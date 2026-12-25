@@ -581,12 +581,35 @@ export class TelegramStreamConsumer {
     }
   }
 
-  /** Top-line activity strip: latest 10 emojis of the given blocks, with [+N] hidden prefix. */
+  /** Activity strip: latest 10 emojis of the given blocks, with [+N] hidden prefix. */
   private formatBlockStrip(blocks: ActivityBlock[] = this.blocks): string {
     if (blocks.length === 0) return "";
     const visible = blocks.slice(-MAX_VISIBLE_BLOCKS);
     const hidden = blocks.length - visible.length;
     return `${hidden > 0 ? `[+${hidden}] ` : ""}${visible.map((block) => block.emoji).join("")}`;
+  }
+
+  private activityCountLabel(count: number): string {
+    const mod10 = count % 10;
+    const mod100 = count % 100;
+    const word =
+      mod10 === 1 && mod100 !== 11
+        ? "шаг"
+        : mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)
+          ? "шага"
+          : "шагов";
+    return `${count} ${word}`;
+  }
+
+  /** Collapsed activity drawer above the answer: details in rich messages, expandable quote in standard HTML. */
+  private renderActivityBlock(blocks: ActivityBlock[] = this.blocks, rich = false): string {
+    if (blocks.length === 0) return "";
+    const strip = escapeHtml(this.formatBlockStrip(blocks));
+    const count = this.activityCountLabel(blocks.length);
+    if (rich) {
+      return `<details><summary>⚙️ Ход работы · ${count}</summary>${strip}</details>`;
+    }
+    return `<blockquote expandable>⚙️ <b>Ход работы</b> · ${count}\n${strip}</blockquote>`;
   }
 
   /** Attach minimalistic turn metadata shown as a footer on the final reply. */
@@ -925,16 +948,16 @@ export class TelegramStreamConsumer {
     return pages;
   }
 
-  /** Decorate page bodies: emoji strip on the first page, page label, notes+footer on the last. */
+  /** Decorate page bodies: activity block on the first page, page label, notes+footer on the last. */
   private decorateStandardPages(
     pageBodies: string[],
-    blockStrip: string,
+    activityBlock: string,
     annotations: string,
   ): string[] {
     const total = pageBodies.length;
     return pageBodies.map((body, index) => {
       const parts: string[] = [];
-      if (index === 0 && blockStrip) parts.push(blockStrip);
+      if (index === 0 && activityBlock) parts.push(activityBlock);
       parts.push(body);
       if (total > 1) parts.push(`<i>Стр. ${index + 1}/${total}</i>`);
       if (index === total - 1 && annotations) parts.push(annotations);
@@ -961,7 +984,7 @@ export class TelegramStreamConsumer {
   /** Standard HTML delivery: one message when it fits, otherwise a two-button paged view. */
   private async deliverStandardHtml(
     cleanFinal: string,
-    blockStrip: string,
+    activityBlock: string,
     footerHtml: string,
     advisorStandard: string,
     statusHtml: string,
@@ -969,7 +992,7 @@ export class TelegramStreamConsumer {
     const annotations = [advisorStandard, statusHtml, footerHtml].filter(Boolean).join("\n\n");
     const failed = this.footerMeta?.status !== undefined && this.footerMeta.status !== "done";
     const bodyHtml = mdToTelegramHtml(cleanFinal) || (failed ? "" : "<i>(Done)</i>");
-    const singleHtml = [blockStrip, bodyHtml, annotations].filter(Boolean).join("\n\n");
+    const singleHtml = [activityBlock, bodyHtml, annotations].filter(Boolean).join("\n\n");
 
     if (singleHtml.length <= STANDARD_SINGLE_MESSAGE_LIMIT) {
       await this.deliverSingleHtml(singleHtml);
@@ -977,7 +1000,7 @@ export class TelegramStreamConsumer {
     }
 
     const pageBodies = this.buildStandardPageBodies(cleanFinal, annotations);
-    const pages = this.decorateStandardPages(pageBodies, blockStrip, annotations);
+    const pages = this.decorateStandardPages(pageBodies, activityBlock, annotations);
 
     if (pages.length <= 1) {
       await this.deliverSingleHtml(pages[0] ?? "<i>(Done)</i>");
@@ -1119,7 +1142,8 @@ export class TelegramStreamConsumer {
     // 3. Prepare final text without control tags
     const cleanRaw = stripDeliveryTags(rawText);
     const cleanFinal = stripThinkTags(cleanRaw);
-    const blockStrip = this.progressMode === "minimal" ? "" : this.formatBlockStrip();
+    const showActivity = this.progressMode !== "minimal" && this.blocks.length > 0;
+    const blockStrip = showActivity ? this.formatBlockStrip() : "";
 
     const footerRich = this.renderFooterHtml(true);
     const footerHtml = this.renderFooterHtml(false);
@@ -1129,10 +1153,11 @@ export class TelegramStreamConsumer {
     // 3a. Private chats with drafts: one rich message (rich limit: 32768 chars / 500 blocks).
     if (this.draftMode && this.useRichMessages) {
       const failed = this.footerMeta?.status !== undefined && this.footerMeta.status !== "done";
+      const activityRich = showActivity ? this.renderActivityBlock(this.blocks, true) : "";
       const bodyRich = mdToRichHtml(
-        [blockStrip, cleanFinal].filter(Boolean).join("\n\n") || (failed ? "" : "(Готово)"),
+        cleanFinal || (failed || showActivity ? "" : "(Готово)"),
       );
-      const richHtml = [bodyRich, this.renderAdvisorNotesHtml(true), statusRich, footerRich]
+      const richHtml = [activityRich, bodyRich, this.renderAdvisorNotesHtml(true), statusRich, footerRich]
         .filter(Boolean)
         .join("\n\n");
       if (richHtml && richHtml.length <= RICH_SINGLE_MESSAGE_CHAR_LIMIT) {
@@ -1155,9 +1180,10 @@ export class TelegramStreamConsumer {
 
     // 3b. Standard HTML: single message when it fits, otherwise a two-button paged view.
     try {
+      const activityStandard = showActivity ? this.renderActivityBlock(this.blocks, false) : "";
       await this.deliverStandardHtml(
         cleanFinal,
-        blockStrip,
+        activityStandard,
         footerHtml,
         this.renderAdvisorNotesHtml(false),
         statusHtml,
