@@ -12,6 +12,7 @@ export const OWNER_COMMANDS: TelegramBotCommand[] = [
   { command: "new", description: "🧹 Новый диалог" },
   { command: "resume", description: "🕘 Сессии проекта" },
   { command: "model", description: "🎯 Модель" },
+  { command: "review", description: "🔎 Ревью кода" },
   { command: "settings", description: "⚙️ Настройки диалога" },
   { command: "status", description: "📊 Статус и токены" },
   { command: "cancel", description: "⏹ Остановить и очистить очередь" },

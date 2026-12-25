@@ -152,12 +152,13 @@ Or run the all-in-one deploy script:
 
 ## 📱 Bot Commands
 
-The owner slash menu is a compact primary surface: `/start`, `/new`, `/resume`, `/model`, `/settings`, `/status`, `/cancel`, `/help`. Advanced commands remain functional as typed commands/aliases and are documented in `/help`.
+The owner slash menu is a compact primary surface: `/start`, `/new`, `/resume`, `/model`, `/review`, `/settings`, `/status`, `/cancel`, `/help`. Advanced commands remain functional as typed commands/aliases and are documented in `/help`.
 
-- `/start` — Compact action card: new dialog, dialogs, model, settings, status, help; Stop appears only while a task is running.
+- `/start` — Compact action card: new dialog, dialogs, model, review, settings, status, help; Stop appears only while a task is running.
 - `/new`, `/clear`, `/reset` — Start a new conversation: numbered-list picker of existing project folders where omp was used (most recent first; number buttons + pager arrows) plus **Detached** (fresh temp folder under `/tmp`, `%TEMP%` on Windows); the current conversation is archived (restorable via `/resume`). The chosen project root becomes `--cwd` for the new dialog.
 - `/resume [number|id|text]` — Lists all sessions of the current project (local omp sessions 📄, continued via `--fork`, plus archived Telegram dialogs 🗄). A valid number selects directly; a session id/path prefix selects directly; otherwise the text filters titles/id/paths, preserving the query across pages. One match selects automatically.
 - `/model [query]` — Numbered-list model picker (8 per page, recent models first, `✓` current, `★` recent, `🧠` reasoning); `/model <substring>` filters the catalog and selects directly on a unique match.
+- `/review [target]` — Runs OMP's `/review`: with no arguments shows modal-style inline buttons (base branch / uncommitted changes / specific commit / custom instructions); with arguments resolves a manual target directly (GitHub PR URL, `pr://`, branch name, `base:<branch>`, `commit:<hash>`, short/full commit hash, or review instructions/focus). Branch/commit pickers are built from the selected project's git repository. PR URL targets rely on OMP's `gh` CLI/auth setup.
 - `/settings` — Per-dialog in-memory settings: Agent (model/thinking/mode pickers), Display (full/compact/minimal progress), Notifications (status reactions, quiet updates). Labels show current values; choices edit in place with `✓`.
 - `/status` — Current model/mode/thinking, running state, queue size, progress mode, tokens, cost, dialog age, project and working directory.
 - `/cancel` — Stop the active task and clear queued prompts.

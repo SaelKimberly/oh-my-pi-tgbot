@@ -28,6 +28,14 @@ import type { AgentBridge } from "../services/agent-bridge";
 import { AttachmentLimitError, extractMessageContext } from "../services/attachments";
 import { escapeHtml } from "../services/formatter";
 import {
+  buildBaseReviewFocus,
+  buildCommitReviewFocus,
+  getCurrentReviewBranch,
+  listReviewBranches,
+  listReviewCommits,
+  UNCOMMITTED_REVIEW_FOCUS,
+} from "../services/review";
+import {
   buildSessionRecap,
   createDetachedWorkspace,
   readLatestSessionCwd,
@@ -43,6 +51,8 @@ import type { TelegramClient } from "./telegram-client";
 const SESSION_PICKER_PAGE_SIZE = 8;
 const MODEL_PICKER_PAGE_SIZE = 8;
 const WORKSPACE_PAGE_SIZE = 5;
+const REVIEW_PAGE_SIZE = 8;
+const REVIEW_COMMIT_LIMIT = 20;
 
 const APPROVAL_MODE_LABELS: Record<"yolo" | "write" | "always-ask", string> = {
   yolo: "Полный доступ (yolo)",
@@ -73,6 +83,7 @@ export class MessageHandler {
   private readonly sessionQueryCallbacks = new Map<string, string>();
   private readonly projectCallbacks = new Map<string, { cwd: string; label: string }>();
   private readonly fileCallbacks = new Map<string, { root: string; relative: string }>();
+  private readonly reviewCallbacks = new Map<string, { kind: "base" | "commit"; value: string; subject?: string }>();
   private readonly pagedReplies = new Map<string, { pages: string[] }>();
   private recentModels: string[] = [];
 
@@ -281,6 +292,10 @@ export class MessageHandler {
           await this.handleModel(message, args);
           return;
 
+        case "/review":
+          await this.handleReview(message, args);
+          return;
+
         case "/mode":
         case "/approval":
           await this.handleApprovalMode(message, args);
@@ -416,6 +431,124 @@ export class MessageHandler {
         editMessage: message,
         replyToMessageId: message.message_id,
       });
+      return;
+    }
+
+    if (data === "cmd_review") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.handleReview(ownerMessage, "", message);
+      return;
+    }
+
+    if (data === "review:menu") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.handleReview(ownerMessage, "", message);
+      return;
+    }
+
+    if (data === "review:uncommitted") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.startReview(ownerMessage, UNCOMMITTED_REVIEW_FOCUS, message);
+      return;
+    }
+
+    if (data === "review:custom") {
+      await this.client.answerCallbackQuery(query.id);
+      const hint = "<blockquote><b>✍️ Свои инструкции</b>\nОтправьте <code>/review &lt;инструкции&gt;</code> — это ручная цель ревью.</blockquote>";
+      if (!(await this.editPickerMessage(chatId, message, hint, {
+        inline_keyboard: [[{ text: "◀ Назад", callback_data: "review:menu" }]],
+      }))) {
+        await this.sendPickerMessage(chatId, threadId, hint, {
+          inline_keyboard: [[{ text: "◀ Назад", callback_data: "review:menu" }]],
+        }, message.message_id);
+      }
+      return;
+    }
+
+    if (data === "review:base") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.renderReviewBranches({
+        chatId,
+        threadId,
+        page: 0,
+        editMessage: message,
+        replyToMessageId: message.message_id,
+      });
+      return;
+    }
+
+    if (data.startsWith("review:basepage:")) {
+      await this.client.answerCallbackQuery(query.id);
+      const page = Number(data.slice("review:basepage:".length));
+      await this.renderReviewBranches({
+        chatId,
+        threadId,
+        page: Number.isFinite(page) ? page : 0,
+        editMessage: message,
+        replyToMessageId: message.message_id,
+      });
+      return;
+    }
+
+    if (data.startsWith("review:base:")) {
+      const key = data.slice("review:base:".length);
+      const entry = this.reviewCallbacks.get(key);
+      if (!entry || entry.kind !== "base") {
+        await this.client.answerCallbackQuery(query.id, {
+          text: "Меню ревью устарело. Откройте /review ещё раз.",
+          show_alert: true,
+        });
+        return;
+      }
+      await this.client.answerCallbackQuery(query.id);
+      const session = await this.agentBridge.getOrCreateSession(chatId, user.id, user.username, threadId);
+      const cwd = session.projectCwd || session.workspaceDir;
+      const current = await getCurrentReviewBranch(cwd);
+      await this.startReview(ownerMessage, buildBaseReviewFocus(entry.value, current), message);
+      return;
+    }
+
+    if (data === "review:commit") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.renderReviewCommits({
+        chatId,
+        threadId,
+        page: 0,
+        editMessage: message,
+        replyToMessageId: message.message_id,
+      });
+      return;
+    }
+
+    if (data.startsWith("review:commitpage:")) {
+      await this.client.answerCallbackQuery(query.id);
+      const page = Number(data.slice("review:commitpage:".length));
+      await this.renderReviewCommits({
+        chatId,
+        threadId,
+        page: Number.isFinite(page) ? page : 0,
+        editMessage: message,
+        replyToMessageId: message.message_id,
+      });
+      return;
+    }
+
+    if (data.startsWith("review:commit:")) {
+      const key = data.slice("review:commit:".length);
+      const entry = this.reviewCallbacks.get(key);
+      if (!entry || entry.kind !== "commit") {
+        await this.client.answerCallbackQuery(query.id, {
+          text: "Меню ревью устарело. Откройте /review ещё раз.",
+          show_alert: true,
+        });
+        return;
+      }
+      await this.client.answerCallbackQuery(query.id);
+      await this.startReview(
+        ownerMessage,
+        buildCommitReviewFocus({ hash: entry.value, subject: entry.subject ?? "" }),
+        message,
+      );
       return;
     }
 
@@ -1000,6 +1133,7 @@ export class MessageHandler {
         { text: "⚙️ Настройки", callback_data: "cmd_settings" },
       ],
       [
+        { text: "🔎 Ревью", callback_data: "cmd_review" },
         { text: "📊 Статус", callback_data: "cmd_status" },
         { text: "📖 Справка", callback_data: "cmd_help" },
       ],
@@ -1024,6 +1158,7 @@ export class MessageHandler {
       "• <code>/new</code> — новый диалог: выбор проекта или Detached; текущий уходит в архив",
       "• <code>/resume [номер|id|поиск]</code> — сессии проекта: поиск по названию/id/пути",
       "• <code>/model [часть названия]</code> — поиск и выбор модели",
+      "• <code>/review [PR URL | ветка | коммит | инструкции]</code> — ревью кода: без аргумента — кнопки режимов, с аргументом — ручная цель",
       "• <code>/settings</code> — настройки диалога: агент, отображение, уведомления",
       "• <code>/status</code> — статус, токены и возраст диалога",
       "• <code>/cancel</code> — остановить активную задачу и очистить очередь",
@@ -1056,6 +1191,272 @@ export class MessageHandler {
       reply_to_message_id: message.message_id,
       parse_mode: "HTML",
     });
+  }
+
+  private registerReviewCallback(
+    kind: "base" | "commit",
+    value: string,
+    subject?: string,
+  ): string {
+    const key = createHash("sha256").update(`${kind}:${value}`).digest("hex").slice(0, 12);
+    this.reviewCallbacks.set(key, { kind, value, subject });
+    while (this.reviewCallbacks.size > 400) {
+      const oldest = this.reviewCallbacks.keys().next().value;
+      if (oldest === undefined) break;
+      this.reviewCallbacks.delete(oldest);
+    }
+    return key;
+  }
+
+  private async sendReviewPicker(params: {
+    chatId: number;
+    threadId?: number;
+    editMessage?: TelegramMessage;
+    replyToMessageId?: number;
+    text: string;
+    markup?: TelegramInlineKeyboardMarkup;
+  }): Promise<void> {
+    if (params.editMessage) {
+      const edited = await this.editPickerMessage(
+        params.chatId,
+        params.editMessage,
+        params.text,
+        params.markup,
+      );
+      if (edited) return;
+    }
+    await this.sendPickerMessage(
+      params.chatId,
+      params.threadId,
+      params.text,
+      params.markup,
+      params.replyToMessageId,
+    );
+  }
+
+  private async handleReview(
+    message: TelegramMessage,
+    args: string,
+    editMessage?: TelegramMessage,
+  ): Promise<void> {
+    const target = args.trim();
+    if (target) {
+      const session = await this.agentBridge.getOrCreateSession(
+        message.chat.id,
+        message.from?.id || this.config.botOwnerId,
+        message.from?.username,
+        message.message_thread_id,
+      );
+      const cwd = session.projectCwd || session.workspaceDir;
+      await this.startReview(message, await this.resolveManualReviewTarget(cwd, target));
+      return;
+    }
+
+    const text = [
+      "<b>🔎 Ревью кода</b>",
+      "<i>Режим как в /review Oh My Pi. Ручная цель: <code>/review &lt;PR URL | ветка | коммит | инструкции&gt;</code></i>",
+    ].join("\n");
+    const markup: TelegramInlineKeyboardMarkup = {
+      inline_keyboard: [
+        [{ text: "1. Против базовой ветки (PR-style)", callback_data: "review:base" }],
+        [{ text: "2. Незакоммиченные изменения", callback_data: "review:uncommitted" }],
+        [{ text: "3. Конкретный коммит", callback_data: "review:commit" }],
+        [{ text: "4. Свои инструкции", callback_data: "review:custom" }],
+        [{ text: "Закрыть", callback_data: "pg:close" }],
+      ],
+    };
+    await this.sendReviewPicker({
+      chatId: message.chat.id,
+      threadId: message.message_thread_id,
+      editMessage,
+      replyToMessageId: message.message_id,
+      text,
+      markup,
+    });
+  }
+
+  private async resolveManualReviewTarget(cwd: string, target: string): Promise<string> {
+    const normalized = target.trim().replace(/\s+/g, " ");
+    if (/^https:\/\/github\.com\/\S+\/pull\/\d+/i.test(normalized) || /^pr:\/\//i.test(normalized)) {
+      return normalized;
+    }
+    const prefixed = normalized.match(/^(base|branch|commit):\s*(.+)$/i);
+    if (prefixed) {
+      const value = prefixed[2].trim();
+      if (prefixed[1].toLowerCase() === "commit") {
+        return buildCommitReviewFocus({ hash: value, subject: "" });
+      }
+      const current = await getCurrentReviewBranch(cwd);
+      return buildBaseReviewFocus(value, current);
+    }
+    if ((await listReviewBranches(cwd)).includes(normalized)) {
+      const current = await getCurrentReviewBranch(cwd);
+      return buildBaseReviewFocus(normalized, current);
+    }
+    if (/^[0-9a-f]{7,40}$/i.test(normalized)) {
+      return buildCommitReviewFocus({ hash: normalized, subject: "" });
+    }
+    return normalized;
+  }
+
+  private async startReview(
+    message: TelegramMessage,
+    target: string,
+    editMessage?: TelegramMessage,
+  ): Promise<void> {
+    const focus = target.trim().replace(/\s+/g, " ");
+    if (!focus) return;
+    if (editMessage) {
+      await this.editPickerMessage(
+        message.chat.id,
+        editMessage,
+        `<blockquote>🔎 <b>Запускаю ревью…</b>\n${escapeHtml(focus.slice(0, 200))}</blockquote>`,
+        { inline_keyboard: [] },
+      );
+    }
+    const suppressReply = !this.isOwnerDm(message.chat.id) && editMessage !== undefined;
+    await this.runAgentPrompt(
+      message.chat.id,
+      message.message_thread_id,
+      message,
+      `/review ${focus}`,
+      F.isPrivateChat(message),
+      { suppressReply },
+    );
+  }
+
+  private async renderReviewBranches(params: {
+    chatId: number;
+    threadId?: number;
+    page: number;
+    editMessage?: TelegramMessage;
+    replyToMessageId?: number;
+  }): Promise<void> {
+    const session = await this.agentBridge.getOrCreateSession(
+      params.chatId,
+      this.config.botOwnerId,
+      undefined,
+      params.threadId,
+    );
+    const cwd = session.projectCwd || session.workspaceDir;
+    const [branches, current] = await Promise.all([
+      listReviewBranches(cwd),
+      getCurrentReviewBranch(cwd),
+    ]);
+    if (branches.length === 0) {
+      await this.sendReviewPicker({
+        ...params,
+        text: `<blockquote><b>Не найдено git-веток.</b>\nУбедитесь, что выбранный проект — git-репозиторий.</blockquote>`,
+        markup: { inline_keyboard: [[{ text: "◀ Назад", callback_data: "review:menu" }]] },
+      });
+      return;
+    }
+
+    const totalPages = Math.max(1, Math.ceil(branches.length / REVIEW_PAGE_SIZE));
+    const page = Math.min(Math.max(0, Math.trunc(params.page)), totalPages - 1);
+    const items = branches.slice(page * REVIEW_PAGE_SIZE, (page + 1) * REVIEW_PAGE_SIZE);
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [
+      this.buildNumberRow(
+        items.map((branch) => `review:base:${this.registerReviewCallback("base", branch)}`),
+      ),
+    ];
+    if (totalPages > 1) {
+      rows.push(
+        this.buildPickerNavRow(
+          page > 0 ? `review:basepage:${page - 1}` : null,
+          page,
+          totalPages,
+          page < totalPages - 1 ? `review:basepage:${page + 1}` : null,
+        ),
+      );
+    }
+    rows.push([
+      { text: "◀ Назад", callback_data: "review:menu" },
+      { text: "Закрыть", callback_data: "pg:close" },
+    ]);
+
+    const lines = items.map(
+      (branch, index) =>
+        `${index + 1}. ${branch === current ? "✓ " : ""}<code>${escapeHtml(branch)}</code>`,
+    );
+    const text = [
+      "<b>🔎 Ревью · базовая ветка</b>",
+      "<i>Выберите ветку для сравнения с текущей (PR-style).</i>",
+      `Текущая: <code>${escapeHtml(current)}</code> · Страница ${page + 1}/${totalPages}`,
+      "",
+      ...lines,
+      "",
+      "<i>Нажмите номер ветки.</i>",
+    ].join("\n");
+    await this.sendReviewPicker({ ...params, text, markup: { inline_keyboard: rows } });
+  }
+
+  private async renderReviewCommits(params: {
+    chatId: number;
+    threadId?: number;
+    page: number;
+    editMessage?: TelegramMessage;
+    replyToMessageId?: number;
+  }): Promise<void> {
+    const session = await this.agentBridge.getOrCreateSession(
+      params.chatId,
+      this.config.botOwnerId,
+      undefined,
+      params.threadId,
+    );
+    const cwd = session.projectCwd || session.workspaceDir;
+    const commits = await listReviewCommits(cwd, REVIEW_COMMIT_LIMIT);
+    if (commits.length === 0) {
+      await this.sendReviewPicker({
+        ...params,
+        text: `<blockquote><b>В проекте не найдено коммитов.</b></blockquote>`,
+        markup: { inline_keyboard: [[{ text: "◀ Назад", callback_data: "review:menu" }]] },
+      });
+      return;
+    }
+
+    const totalPages = Math.max(1, Math.ceil(commits.length / REVIEW_PAGE_SIZE));
+    const page = Math.min(Math.max(0, Math.trunc(params.page)), totalPages - 1);
+    const items = commits.slice(page * REVIEW_PAGE_SIZE, (page + 1) * REVIEW_PAGE_SIZE);
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [
+      this.buildNumberRow(
+        items.map(
+          (commit) =>
+            `review:commit:${this.registerReviewCallback("commit", commit.hash, commit.subject)}`,
+        ),
+      ),
+    ];
+    if (totalPages > 1) {
+      rows.push(
+        this.buildPickerNavRow(
+          page > 0 ? `review:commitpage:${page - 1}` : null,
+          page,
+          totalPages,
+          page < totalPages - 1 ? `review:commitpage:${page + 1}` : null,
+        ),
+      );
+    }
+    rows.push([
+      { text: "◀ Назад", callback_data: "review:menu" },
+      { text: "Закрыть", callback_data: "pg:close" },
+    ]);
+
+    const lines = items.map(
+      (commit, index) =>
+        `${index + 1}. <code>${escapeHtml(commit.hash)}</code> ${escapeHtml(
+          commit.subject.length > 90 ? `${commit.subject.slice(0, 89)}…` : commit.subject,
+        )}`,
+    );
+    const text = [
+      "<b>🔎 Ревью · коммит</b>",
+      "<i>Выберите коммит для проверки.</i>",
+      `Страница ${page + 1}/${totalPages}`,
+      "",
+      ...lines,
+      "",
+      "<i>Нажмите номер коммита.</i>",
+    ].join("\n");
+    await this.sendReviewPicker({ ...params, text, markup: { inline_keyboard: rows } });
   }
 
   private async handleReset(message: TelegramMessage): Promise<void> {
@@ -1380,6 +1781,7 @@ export class MessageHandler {
     message: TelegramMessage,
     promptText: string,
     isPrivateChat: boolean,
+    options?: { suppressReply?: boolean },
   ): Promise<void> {
     const userId = message.from?.id || 0;
     const username = message.from?.username;
@@ -1390,6 +1792,7 @@ export class MessageHandler {
       userId,
       username,
       messageId: message.message_id,
+      suppressReply: options?.suppressReply,
     });
     if (admission.status !== "started") {
       if (admission.status === "queued") {
@@ -1404,14 +1807,20 @@ export class MessageHandler {
             [{ text: "Убрать из очереди", callback_data: `queue:withdraw:${admission.id}` }],
           ],
         };
-        await this.sendPickerMessage(chatId, threadId, ack, markup, message.message_id);
+        await this.sendPickerMessage(
+          chatId,
+          threadId,
+          ack,
+          markup,
+          options?.suppressReply ? undefined : message.message_id,
+        );
       } else if (admission.status === "full") {
         await this.sendPickerMessage(
           chatId,
           threadId,
           `<blockquote>⏳ Очередь заполнена (${admission.max}). Дождитесь выполнения или отправьте <code>/cancel</code>.</blockquote>`,
           undefined,
-          message.message_id,
+          options?.suppressReply ? undefined : message.message_id,
         );
       }
       return;
@@ -1421,6 +1830,7 @@ export class MessageHandler {
     let currentPrompt = promptText;
     let currentUser = userId;
     let currentUsername = username;
+    let currentSuppressReply = options?.suppressReply ?? false;
     try {
       while (true) {
         await this.executeReservedPrompt(
@@ -1431,12 +1841,14 @@ export class MessageHandler {
           currentUser,
           currentUsername,
           isPrivateChat,
+          currentSuppressReply,
         );
         const next = this.agentBridge.dequeuePrompt(chatId, threadId);
         if (!next) break;
         currentPrompt = next.prompt;
         currentUser = next.userId;
         currentUsername = next.username;
+        currentSuppressReply = next.suppressReply ?? false;
         currentMessage = {
           ...message,
           message_id: next.messageId ?? message.message_id,
@@ -1467,13 +1879,14 @@ export class MessageHandler {
     userId: number,
     username: string | undefined,
     isPrivateChat: boolean,
+    suppressReply = false,
   ): Promise<void> {
     const session = await this.agentBridge.getOrCreateSession(chatId, userId, username, threadId);
     const allowArtifacts = this.isOwnerDm(chatId) && isPrivateChat;
     const streamer = new TelegramStreamConsumer({
       chatId,
       messageThreadId: threadId,
-      replyToMessageId: message.message_id,
+      replyToMessageId: suppressReply ? undefined : message.message_id,
       client: this.client,
       enableStreaming: this.config.enableStreaming,
       enableReactions: this.config.enableReactions,

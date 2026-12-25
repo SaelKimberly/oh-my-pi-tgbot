@@ -42,6 +42,7 @@ function makeHandler(overrides?: {
   const documents: Array<{ chatId: number; filePath: string; filename: string; caption?: string }> = [];
   const calls: string[] = [];
   let lastPromptCall: { chatId: number; prompt: string } | undefined;
+  let lastStreamerArg: { replyToMessageId?: number } | undefined;
 
   const client = {
     sendMessage: async (chatId: number, text: string, options?: Record<string, unknown>) => {
@@ -223,12 +224,14 @@ function makeHandler(overrides?: {
       _username: unknown,
       prompt: string,
       streamerArg?: {
+        replyToMessageId?: number;
         start?: () => Promise<void>;
         onTextDelta?: (delta: string) => void;
         finalize?: () => Promise<void>;
       },
     ) => {
       lastPromptCall = { chatId: ownerId, prompt };
+      lastStreamerArg = streamerArg;
       try {
         overrides?.onPromptStart?.();
         if (overrides?.holdPrompt) await overrides.holdPrompt;
@@ -276,6 +279,7 @@ function makeHandler(overrides?: {
     calls,
     session,
     lastPrompt: () => lastPromptCall,
+    lastStreamer: () => lastStreamerArg,
   };
 }
 
@@ -978,6 +982,132 @@ describe("P0 privacy, callbacks, queue, and terminal states", () => {
 
       await handler.handleMessage(ownerMessage("/export"));
       expect(documents.some((entry) => entry.filename === "dialog.jsonl")).toBe(true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("review mode shows omp-style buttons and forwards a manual target", async () => {
+    const { handler, sent, lastPrompt, session } = makeHandler();
+
+    await handler.handleMessage(ownerMessage("/review"));
+    expect(sent[0].text).toContain("Ревью кода");
+    const menu = (sent[0].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+    }).inline_keyboard.flat();
+    expect(menu.map((button) => button.text)).toEqual([
+      "1. Против базовой ветки (PR-style)",
+      "2. Незакоммиченные изменения",
+      "3. Конкретный коммит",
+      "4. Свои инструкции",
+      "Закрыть",
+    ]);
+    expect(menu[0].callback_data).toBe("review:base");
+    expect(menu[3].callback_data).toBe("review:custom");
+
+    await handler.handleMessage(ownerMessage("/review https://github.com/owner/repo/pull/42"));
+    expect(lastPrompt()).toEqual({
+      chatId: ownerId,
+      prompt: "/review https://github.com/owner/repo/pull/42",
+    });
+    expect(session.isRunning).toBe(false);
+  });
+
+  test("group review callback suppresses reply/reaction to the ephemeral picker message", async () => {
+    const { handler, lastStreamer, session } = makeHandler();
+    const query = callbackQuery("review:uncommitted", -100500, 42);
+    query.message!.ephemeral_message_id = 88;
+
+    await handler.handleCallbackQuery(query);
+
+    expect(lastStreamer()?.replyToMessageId).toBeUndefined();
+    expect(session.isRunning).toBe(false);
+  });
+
+  test("review buttons select uncommitted changes, base branch, and commit targets", async () => {
+    const root = await fs.mkdtemp("/tmp/omp-review-");
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_COUNT: "0",
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    const git = async (...args: string[]) => {
+      const proc = Bun.spawn(["git", ...args], {
+        cwd: root,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: gitEnv,
+      });
+      const [stderr, exitCode] = await Promise.all([
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${stderr}`);
+    };
+    try {
+      await git("init", "-q");
+      await git("config", "user.email", "owner@example.com");
+      await git("config", "user.name", "Owner");
+      await fs.writeFile(path.join(root, "a.txt"), "one");
+      await git("add", "a.txt");
+      await git("commit", "-q", "-m", "first commit");
+      await git("branch", "feature");
+      await fs.writeFile(path.join(root, "a.txt"), "two");
+      await git("add", "a.txt");
+      await git("commit", "-q", "-m", "second commit");
+
+      const { handler, sent, edits, lastPrompt, session } = makeHandler();
+      session.projectCwd = root;
+      session.workspaceDir = root;
+
+      await handler.handleMessage(ownerMessage("/review feature"));
+      expect(lastPrompt()?.prompt).toMatch(
+        /^\/review Review changes between feature and .+ \(PR-style\) using git diff /,
+      );
+      await handler.handleMessage(ownerMessage("/review commit:abc1234"));
+      expect(lastPrompt()).toEqual({
+        chatId: ownerId,
+        prompt: "/review Review commit abc1234 using git show abc1234.",
+      });
+
+      await handler.handleCallbackQuery(callbackQuery("review:uncommitted"));
+      expect(lastPrompt()?.prompt).toContain("/review Review uncommitted changes");
+
+      await handler.handleCallbackQuery(callbackQuery("review:base"));
+      expect(edits.length).toBeGreaterThan(0);
+      const branchText = edits[edits.length - 1]?.text ?? sent[sent.length - 1]?.text ?? "";
+      expect(branchText).toContain("базовая ветка");
+      const branchMarkup = (edits[edits.length - 1]?.options?.reply_markup ??
+        sent[sent.length - 1]?.options?.reply_markup) as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      };
+      const branchCallback = branchMarkup.inline_keyboard[0].find((button) =>
+        button.callback_data?.startsWith("review:base:"),
+      )?.callback_data;
+      expect(branchCallback).toBeDefined();
+      await handler.handleCallbackQuery(callbackQuery(branchCallback!));
+      expect(lastPrompt()?.prompt).toMatch(
+        /^\/review Review changes between .+ and .+ \(PR-style\) using git diff /,
+      );
+
+      await handler.handleCallbackQuery(callbackQuery("review:commit"));
+      const commitText = edits[edits.length - 1]?.text ?? "";
+      expect(commitText).toContain("Ревью · коммит");
+      expect(commitText).toContain("second commit");
+      const commitMarkup = edits[edits.length - 1]?.options?.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      };
+      const commitCallback = commitMarkup.inline_keyboard[0].find((button) =>
+        button.callback_data?.startsWith("review:commit:"),
+      )?.callback_data;
+      expect(commitCallback).toBeDefined();
+      await handler.handleCallbackQuery(callbackQuery(commitCallback!));
+      expect(lastPrompt()?.prompt).toMatch(/^\/review Review commit [0-9a-f]+ using git show /);
+
+      await handler.handleCallbackQuery(callbackQuery("review:custom"));
+      expect(edits[edits.length - 1]?.text).toContain("/review");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

@@ -49,7 +49,7 @@ No build, lint, or typecheck scripts exist. `tsconfig.json` uses `noEmit`; Bun r
 |---|---|
 | Entry/config | `src/index.ts`, `src/core/config.ts`, `src/core/types.ts` |
 | Bot orchestration | `src/bot/bot.ts`, `src/bot/handlers.ts`, `src/bot/middlewares.ts`, `src/bot/telegram-client.ts`, `src/bot/commands-registry.ts` |
-| Agent/streaming | `src/services/agent-bridge.ts`, `src/services/streamer.ts`, `src/services/formatter.ts`, `src/services/attachments.ts`, `src/services/file-delivery.ts`, `src/services/topics.ts` |
+| Agent/streaming | `src/services/agent-bridge.ts`, `src/services/streamer.ts`, `src/services/formatter.ts`, `src/services/attachments.ts`, `src/services/file-delivery.ts`, `src/services/review.ts`, `src/services/topics.ts` |
 | Setup/docs | `README.md`, `.env.example`, `skills/omp-telegram-bot/SKILL.md`, `skills/telegram-premium-emoji/SKILL.md`, `skills/telegram-topic-manager/SKILL.md` |
 | Deployment | `deploy.sh`, `Dockerfile`, `docker-compose.yml`, `omp-telegram.service` |
 

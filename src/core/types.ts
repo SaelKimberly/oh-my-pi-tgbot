@@ -315,6 +315,7 @@ export interface QueuedPrompt {
   userId: number;
   username?: string;
   messageId?: number;
+  suppressReply?: boolean;
   createdAt: number;
 }
 

@@ -11,6 +11,7 @@ describe("Owner command registry", () => {
       "new",
       "resume",
       "model",
+      "review",
       "settings",
       "status",
       "cancel",
