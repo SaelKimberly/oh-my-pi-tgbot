@@ -109,12 +109,15 @@ export class OmpTelegramBot {
             });
           } else if (update.stopped_message_generation) {
             const stopped = update.stopped_message_generation;
-            const cancelled =
-              this.agentBridge.cancelTask(stopped.chat.id, stopped.message_thread_id) ||
-              this.agentBridge.cancelTask(stopped.chat.id);
-            if (cancelled) {
+            const result =
+              this.agentBridge.cancelActiveAndQueue(stopped.chat.id, stopped.message_thread_id);
+            const fallback =
+              result.active || result.cleared > 0
+                ? result
+                : this.agentBridge.cancelActiveAndQueue(stopped.chat.id);
+            if (fallback.active || fallback.cleared > 0) {
               console.log(
-                `⏹ Generation stopped by user (chat=${stopped.chat.id}, draft=${stopped.draft_id})`,
+                `⏹ Generation stopped by user (chat=${stopped.chat.id}, draft=${stopped.draft_id}, cleared=${fallback.cleared})`,
               );
             }
           }

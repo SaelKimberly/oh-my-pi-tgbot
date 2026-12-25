@@ -140,7 +140,7 @@ describe("Draft streaming, rich final and action bars", () => {
     expect(rich).toHaveLength(1);
     expect(rich[0].html).toContain("<table bordered striped compact>");
     expect(rich[0].html).toContain("🧠");
-    expect(rich[0].html).toContain("Answer");
+    expect(rich[0].html).toContain("<p>Answer</p>");
     const markup = rich[0].options?.reply_markup as {
       inline_keyboard: Array<Array<{ callback_data?: string }>>;
     };
@@ -667,8 +667,8 @@ describe("Long output: rich limit and paged view", () => {
     expect(markup.inline_keyboard[0][1]).toMatchObject({
       text: "▶",
       callback_data: "pgm:testpage:1",
-      style: "primary",
     });
+    expect(markup.inline_keyboard[0][1].style).toBeUndefined();
   });
 
   test("short standard answer is a single message without pager buttons", async () => {
@@ -707,5 +707,210 @@ describe("Long output: rich limit and paged view", () => {
     expect(edits[0].text).toContain("Short answer");
     expect(edits[0].text).not.toContain("Стр.");
     expect(edits[0].options?.reply_markup).toEqual({ inline_keyboard: [] });
+  });
+});
+
+describe("Progress modes, terminal status, artifacts, and status reactions", () => {
+  test("compact and minimal progress omit thinking details", () => {
+    const client = {
+      sendMessage: async () => ({ message_id: 1, date: 0, chat: { id: 1, type: "private" } }),
+      editMessageText: async () => true,
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+      sendMessageDraft: async () => true,
+      sendRichMessageDraft: async () => true,
+    } as unknown as TelegramClient;
+
+    const make = (progressMode: "full" | "compact" | "minimal") =>
+      new TelegramStreamConsumer({
+        chatId: 1,
+        client,
+        enableStreaming: false,
+        enableReactions: false,
+        enableStickers: false,
+        progressMode,
+      });
+    const build = (streamer: TelegramStreamConsumer, rich = false): string => {
+      const target = streamer as unknown as { buildProgressHtml(value?: boolean): string };
+      return target.buildProgressHtml(rich);
+    };
+
+    for (const mode of ["compact", "minimal"] as const) {
+      const streamer = make(mode);
+      streamer.onThinkingStart();
+      streamer.onThinkingDelta("secret thought");
+      streamer.onThinkingEnd();
+      streamer.onToolStart("bash", { command: "ls" });
+      streamer.onTextDelta("Visible answer");
+      const html = build(streamer);
+      expect(html).not.toContain("secret thought");
+      expect(html).toContain(mode === "minimal" ? "⏳ Работаю…" : "Visible answer");
+    }
+  });
+
+  test("heartbeat repaints compact elapsed status while a turn is running", async () => {
+    const beat = Promise.withResolvers<void>();
+    const edits: string[] = [];
+    const client = {
+      sendMessage: async () => ({ message_id: 5, date: 0, chat: { id: -1, type: "group" } }),
+      editMessageText: async (_chatId: number, _id: number, text: string) => {
+        edits.push(text);
+        if (text.includes("Работаю")) beat.resolve();
+        return true;
+      },
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+
+    const streamer = new TelegramStreamConsumer({
+      chatId: -1,
+      client,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: false,
+      progressMode: "compact",
+      heartbeatMs: 10,
+      debounceMs: 60_000,
+    });
+    await streamer.start();
+    await beat.promise;
+    expect(edits.some((text) => text.includes("Работаю…"))).toBe(true);
+    await streamer.finalize();
+  });
+
+  test("terminal status renders outside the answer body in standard and rich replies", async () => {
+    const edits: string[] = [];
+    const groupClient = {
+      sendMessage: async () => ({ message_id: 5, date: 0, chat: { id: -1, type: "group" } }),
+      editMessageText: async (_chatId: number, _id: number, text: string) => {
+        edits.push(text);
+        return true;
+      },
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+    const groupStreamer = new TelegramStreamConsumer({
+      chatId: -1,
+      client: groupClient,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: false,
+      debounceMs: 60_000,
+    });
+    await groupStreamer.start();
+    groupStreamer.onTextDelta("Partial answer");
+    groupStreamer.setFooterMeta({
+      durationMs: 900,
+      status: "error",
+      statusMessage: "Повторите запрос",
+    });
+    await groupStreamer.finalize();
+    expect(edits[0]).toContain("Partial answer");
+    expect(edits[0]).toContain("Ошибка выполнения.");
+    expect(edits[0]).toContain("Повторите запрос");
+    expect(edits[0].indexOf("Partial answer")).toBeLessThan(edits[0].indexOf("Ошибка выполнения"));
+
+    const rich: Array<{ html?: string }> = [];
+    const privateClient = {
+      sendMessageDraft: async () => true,
+      sendRichMessageDraft: async () => true,
+      sendRichMessage: async (_chatId: number, message: { html?: string }) => {
+        rich.push({ html: message.html });
+        return { message_id: 1, date: 0, chat: { id: 1, type: "private" } };
+      },
+      sendMessage: async () => ({ message_id: 1, date: 0, chat: { id: 1, type: "private" } }),
+      editMessageText: async () => true,
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+    const privateStreamer = new TelegramStreamConsumer({
+      chatId: 1,
+      client: privateClient,
+      enableStreaming: true,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: true,
+      debounceMs: 60_000,
+    });
+    await privateStreamer.start();
+    privateStreamer.onTextDelta("Partial rich");
+    privateStreamer.setFooterMeta({
+      durationMs: 900,
+      status: "stopped",
+      statusMessage: "Задача прервана пользователем.",
+    });
+    await privateStreamer.finalize();
+    expect(rich).toHaveLength(1);
+    expect(rich[0].html).toContain("Partial rich");
+    expect(rich[0].html).toContain("Остановлено пользователем.</b><br>Задача прервана пользователем.");
+    expect(rich[0].html!.indexOf("Partial rich")).toBeLessThan(
+      rich[0].html!.indexOf("Остановлено пользователем"),
+    );
+  });
+
+  test("artifacts are exposed and stripped from the visible answer", async () => {
+    const sent: string[] = [];
+    const client = {
+      sendMessage: async (_chatId: number, text: string) => {
+        sent.push(text);
+        return { message_id: 1, date: 0, chat: { id: -1, type: "group" } };
+      },
+      editMessageText: async () => true,
+      sendChatAction: async () => true,
+      setMessageReaction: async () => true,
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+    const streamer = new TelegramStreamConsumer({
+      chatId: -1,
+      client,
+      enableStreaming: false,
+      enableReactions: false,
+      enableStickers: false,
+      parseArtifacts: true,
+    });
+    streamer.onTextDelta("Answer\n\n[SEND_FILE:note.txt|caption]");
+    await streamer.finalize();
+    expect(streamer.getArtifacts()).toEqual([{ path: "note.txt", caption: "caption" }]);
+    expect(sent.join("\n")).toContain("Answer");
+    expect(sent.join("\n")).not.toContain("SEND_FILE");
+  });
+
+  test("optional status reactions use accepted/done/error emojis", async () => {
+    const reactions: string[][] = [];
+    const client = {
+      sendMessage: async () => ({ message_id: 5, date: 0, chat: { id: -1, type: "group" } }),
+      editMessageText: async () => true,
+      sendChatAction: async () => true,
+      setMessageReaction: async (
+        _chatId: number,
+        _id: number,
+        types: Array<{ emoji?: string }>,
+      ) => {
+        reactions.push(types.map((item) => item.emoji ?? ""));
+        return true;
+      },
+      sendSticker: async () => ({}),
+    } as unknown as TelegramClient;
+    const streamer = new TelegramStreamConsumer({
+      chatId: -1,
+      client,
+      enableStreaming: false,
+      enableReactions: false,
+      enableStickers: false,
+      isPrivateChat: false,
+      replyToMessageId: 10,
+      statusReactions: true,
+    });
+    await streamer.start();
+    streamer.onTextDelta("Done");
+    streamer.setFooterMeta({ durationMs: 10, status: "error", statusMessage: "x" });
+    await streamer.finalize();
+    expect(reactions).toEqual([["👀"], ["👎"]]);
   });
 });

@@ -6,26 +6,28 @@ import { loadConfig } from "../src/core/config";
 describe("Owner command registry", () => {
   test("contains only implemented owner commands and aliases", () => {
     const commands = OWNER_COMMANDS.map((command) => command.command);
-    expect(commands).toContain("start");
-    expect(commands).toContain("new");
-    expect(commands).toContain("newproject");
-    expect(commands).toContain("model");
-    expect(commands).toContain("thinking");
-    expect(commands).toContain("mode");
-    expect(commands).toContain("status");
-    expect(commands).toContain("cancel");
-    expect(commands).toContain("import");
-    expect(commands).toContain("resume");
-    expect(commands).toContain("help");
-    // Hidden aliases stay functional but are trimmed from the command menu.
+    expect(commands).toEqual([
+      "start",
+      "new",
+      "resume",
+      "model",
+      "settings",
+      "status",
+      "cancel",
+      "help",
+    ]);
+    // Advanced commands/aliases stay functional but are trimmed from the primary menu.
+    expect(commands).not.toContain("newproject");
+    expect(commands).not.toContain("thinking");
+    expect(commands).not.toContain("mode");
+    expect(commands).not.toContain("import");
     expect(commands).not.toContain("models");
     expect(commands).not.toContain("effort");
     expect(commands).not.toContain("stats");
     expect(commands).not.toContain("tools");
     expect(commands).not.toContain("workspace");
+    expect(commands).not.toContain("export");
     expect(commands).not.toContain("topic");
-    expect(commands).not.toContain("compact");
-    expect(commands).not.toContain("skills");
   });
 
   test("publishes commands only to the owner's chat scope", async () => {

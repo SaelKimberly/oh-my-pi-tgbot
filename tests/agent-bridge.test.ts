@@ -502,3 +502,137 @@ printf '%s\\n' '{"type":"message_end","message":{"role":"custom","customType":"a
     expect(captured).toEqual([[{ note: "Broken build", severity: "blocker", advisor: "reviewer" }]]);
   });
 });
+
+describe("Prompt queue and terminal outcome", () => {
+  test("queue is FIFO, bounded, withdrawable, and cleared by cancelActiveAndQueue", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
+    temporaryRoots.push(root);
+    const bridge = new AgentBridge(
+      loadConfig({
+        telegramToken: "mock-token",
+        botOwnerId: 123,
+        workspaceRoot: path.join(root, "workspaces"),
+        sessionRoot: path.join(root, "sessions"),
+      }),
+    );
+    const session = await bridge.getOrCreateSession(123, 123, "owner");
+    expect(bridge.reservePrompt(123)).toBe(true);
+    expect(bridge.reservePrompt(123)).toBe(false);
+    session.isRunning = false;
+    session.currentProcessAbortController = new AbortController();
+
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const result = bridge.enqueuePrompt(123, undefined, {
+        prompt: `p${i}`,
+        userId: 123,
+        username: "owner",
+        messageId: i,
+      });
+      expect(result.status).toBe("queued");
+      if (result.status === "queued") ids.push(result.id);
+    }
+    expect(
+      bridge.enqueuePrompt(123, undefined, {
+        prompt: "overflow",
+        userId: 123,
+        username: "owner",
+        messageId: 9,
+      }),
+    ).toEqual({ status: "full", max: 5 });
+    expect(bridge.withdrawQueuedPrompt(123, undefined, ids[1])).toEqual({
+      removed: true,
+      remaining: 4,
+    });
+    session.isRunning = true;
+    const controller = session.currentProcessAbortController;
+    const cancelled = bridge.cancelActiveAndQueue(123);
+    expect(cancelled).toEqual({ active: true, cleared: 4 });
+    expect(controller?.signal.aborted).toBe(true);
+    expect(session.queuedPrompts).toEqual([]);
+  });
+
+  test("submitPrompt atomically starts when idle and queues when busy", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
+    temporaryRoots.push(root);
+    const bridge = new AgentBridge(
+      loadConfig({
+        telegramToken: "mock-token",
+        botOwnerId: 123,
+        workspaceRoot: path.join(root, "workspaces"),
+        sessionRoot: path.join(root, "sessions"),
+      }),
+    );
+    await bridge.getOrCreateSession(123, 123, "owner");
+    const first = bridge.submitPrompt(123, undefined, {
+      prompt: "first",
+      userId: 123,
+      username: "owner",
+      messageId: 1,
+    });
+    expect(first).toEqual({ status: "started" });
+    const second = bridge.submitPrompt(123, undefined, {
+      prompt: "second",
+      userId: 123,
+      username: "owner",
+      messageId: 2,
+    });
+    expect(second.status).toBe("queued");
+  });
+
+  test("provider failure records terminal status instead of appending error text to the answer", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tgbot-test-"));
+    temporaryRoots.push(root);
+    const executable = path.join(root, "fake-omp.sh");
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env bash
+set -eu
+if [ "\${1:-}" = "models" ]; then
+  printf '%s\\n' '{"models":[{"provider":"test","id":"model","selector":"test/model","name":"Test Model","reasoning":true,"thinking":["low"],"input":["text"]}]}'
+  exit 0
+fi
+cat > /dev/null
+printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial"}}'
+exit 7
+`,
+      { mode: 0o700 },
+    );
+    const bridge = new AgentBridge(
+      loadConfig({
+        telegramToken: "mock-token",
+        botOwnerId: 123,
+        defaultModel: "test/model",
+        defaultThinkingLevel: "low",
+        systemPrompt: "",
+        ompExecutable: executable,
+        workspaceRoot: path.join(root, "workspaces"),
+        sessionRoot: path.join(root, "sessions"),
+      }),
+    );
+    const deltas: string[] = [];
+    let footer: Record<string, unknown> | undefined;
+    const streamer = {
+      start: async () => undefined,
+      onTurnStart: () => undefined,
+      onToolStart: () => undefined,
+      onToolEnd: () => undefined,
+      onTextDelta: (delta: string) => deltas.push(delta),
+      recordBlock: () => undefined,
+      onThinkingStart: () => undefined,
+      onThinkingDelta: () => undefined,
+      onThinkingEnd: () => undefined,
+      setFooterMeta: (meta: Record<string, unknown>) => {
+        footer = meta;
+      },
+      finalize: async () => undefined,
+    } as unknown as TelegramStreamConsumer;
+
+    await bridge.initializeModelCatalog();
+    await bridge.executePrompt(123, 123, "owner", "hello", streamer);
+
+    expect(deltas).toEqual(["partial"]);
+    expect(footer?.status).toBe("error");
+    expect(String(footer?.statusMessage)).toContain("ошибкой");
+  });
+});

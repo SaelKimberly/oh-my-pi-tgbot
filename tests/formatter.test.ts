@@ -3,6 +3,7 @@ import {
   escapeHtml,
   extractReactions,
   extractStickers,
+  mdToRichHtml,
   mdToTelegramHtml,
   splitTelegramText,
   stripCustomEmoji,
@@ -16,17 +17,37 @@ describe("Telegram Formatter & Markdown Converter", () => {
     expect(escapeHtml("1 < 2 & 3 > 0")).toBe("1 &lt; 2 &amp; 3 &gt; 0");
   });
 
-  test("mdToRichHtml keeps native <footer> blocks while standard HTML escapes them", async () => {
-    const { mdToRichHtml } = await import("../src/services/formatter");
+  test("mdToRichHtml keeps native <footer> blocks while standard HTML escapes them", () => {
     expect(mdToRichHtml("Answer\n\n<footer>⏱ 1.2s</footer>")).toContain("<footer>⏱ 1.2s</footer>");
     expect(mdToTelegramHtml("Answer\n\n<footer>⏱ 1.2s</footer>")).toContain("&lt;footer&gt;");
   });
 
-  test("mdToRichHtml keeps blockquote cite credits while standard HTML escapes cite", async () => {
-    const { mdToRichHtml } = await import("../src/services/formatter");
+  test("mdToRichHtml keeps blockquote cite credits while standard HTML escapes cite", () => {
     const note = "<blockquote>⛔ <b>Advisor · blocker</b>\nBroken<cite>⛔ blocker</cite></blockquote>";
     expect(mdToRichHtml(note)).toContain("<cite>⛔ blocker</cite>");
     expect(mdToTelegramHtml(note)).toContain("&lt;cite&gt;");
+  });
+
+  test("mdToRichHtml preserves paragraphs, line breaks and markdown lists", () => {
+    const html = mdToRichHtml("Intro line\nnext line\n\n- one\n- two\n\n1. first\n2. second");
+    expect(html).toContain("<p>Intro line<br>next line</p>");
+    expect(html).toContain("<ul><li>one</li><li>two</li></ul>");
+    expect(html).toContain("<ol><li>first</li><li>second</li></ol>");
+  });
+
+  test("mdToRichHtml keeps multiline blockquotes and code block newlines readable", () => {
+    const quote = mdToRichHtml("> first line\n> second line");
+    expect(quote).toContain("<blockquote>first line<br>second line</blockquote>");
+
+    const code = mdToRichHtml("```ts\nconst a = 1;\nconst b = 2;\n```");
+    expect(code).toContain("const a = 1;\nconst b = 2;");
+    expect(code).not.toContain("<br>");
+  });
+
+  test("mdToRichHtml keeps native tables as top-level blocks", () => {
+    const html = mdToRichHtml("Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |");
+    expect(html).toContain("<table bordered striped compact>");
+    expect(html).not.toContain("<p><table");
   });
 
   test("stripCustomEmoji falls back to plain emoji text", () => {

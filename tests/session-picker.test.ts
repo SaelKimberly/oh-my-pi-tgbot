@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { MessageHandler } from "../src/bot/handlers";
 import { loadConfig } from "../src/core/config";
-import type { TelegramCallbackQuery, TelegramInlineKeyboardMarkup } from "../src/core/types";
+import type {
+  TelegramCallbackQuery,
+  TelegramInlineKeyboardMarkup,
+  TelegramMessage,
+} from "../src/core/types";
 import type { AgentBridge } from "../src/services/agent-bridge";
 import type { TelegramClient } from "../src/bot/telegram-client";
 import type { SessionSummary } from "../src/services/session-library";
@@ -91,11 +95,15 @@ function makeHandler(options: {
     },
   } as unknown as AgentBridge;
 
+  const topicManager = {
+    parseTopicLink: () => null,
+    isTopicActive: async () => true,
+  };
   const handler = new MessageHandler(
     client,
     bridge,
     loadConfig({ telegramToken: "mock", botOwnerId: 123 }),
-    {} as never,
+    topicManager as never,
   );
   return { handler, edits, sent, answers, deletions, imported, resumed };
 }
@@ -173,8 +181,8 @@ describe("Project session picker (/resume)", () => {
     expect(rows[0].map((button) => button.text)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
     expect(rows[1].map((button) => button.callback_data)).toEqual([undefined, "pg:resume:1"]);
     expect(rows[1][0].disabled).toEqual({});
-    expect(rows[1][1].style).toBe("primary");
-    expect(rows[2][0].style).toBe("danger");
+    expect(rows[1][1].style).toBeUndefined();
+    expect(rows[2][0].style).toBeUndefined();
 
     await handler.handleCallbackQuery(callbackQuery("pg:resume:1"));
     expect(edits[1].text).toContain("Страница 2/2");
@@ -234,5 +242,69 @@ describe("All local sessions picker (/import)", () => {
     await handler.handleCallbackQuery(callbackQuery("pg:close"));
     expect(answers).toHaveLength(1);
     expect(deletions).toEqual([{ chatId: 123, messageId: 55 }]);
+  });
+});
+
+describe("/resume text search", () => {
+  function ownerMessage(text: string): TelegramMessage {
+    return {
+      message_id: 10,
+      date: 0,
+      chat: { id: 123, type: "private" },
+      from: { id: 123, is_bot: false, first_name: "Owner" },
+      text,
+    };
+  }
+
+  test("filters project sessions by title and preserves the query across pages", async () => {
+    const projectSessions = Array.from({ length: 10 }, (_, index) =>
+      makeSummary(index + 1, { title: `Alpha report ${index + 1}` }),
+    );
+    projectSessions.push(makeSummary(99, { title: "Beta notes" }));
+    const { handler, sent, edits } = makeHandler({ projectSessions });
+
+    await handler.handleMessage(ownerMessage("/resume Alpha"));
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain("Поиск: <code>Alpha</code>");
+    expect(sent[0].text).toContain("Найдено: 10");
+    expect(sent[0].text).not.toContain("Beta notes");
+    expect(sent[0].text).toContain("Страница 1/2");
+    const markup = sent[0].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ callback_data?: string }>>;
+    };
+    const next = markup.inline_keyboard[1].find((button) => button.callback_data?.startsWith("pg:resume:1"));
+    expect(next?.callback_data).toBeDefined();
+    expect(next?.callback_data?.split(":").length).toBe(4);
+
+    await handler.handleCallbackQuery(callbackQuery(next!.callback_data!));
+    expect(edits[0].text).toContain("Поиск: <code>Alpha</code>");
+    expect(edits[0].text).toContain("Страница 2/2");
+    expect(edits[0].text).not.toContain("Beta notes");
+  });
+
+  test("a unique text match selects the session; no match reports not found", async () => {
+    const projectSessions = [
+      makeSummary(1, { title: "Unique deploy notes" }),
+      makeSummary(2, { title: "Other" }),
+    ];
+    const { handler, sent, imported } = makeHandler({ projectSessions });
+
+    await handler.handleMessage(ownerMessage("/resume Unique"));
+    expect(imported).toEqual(["/tmp/session-1.jsonl"]);
+    expect(sent[sent.length - 1].text).toContain("Локальная сессия выбрана");
+
+    await handler.handleMessage(ownerMessage("/resume missing"));
+    expect(sent[sent.length - 1].text).toContain("Сессия не найдена");
+  });
+
+  test("numeric index still selects before text filtering", async () => {
+    const projectSessions = [
+      makeSummary(1, { title: "First" }),
+      makeSummary(2, { title: "Second" }),
+    ];
+    const { handler, imported } = makeHandler({ projectSessions });
+    await handler.handleMessage(ownerMessage("/resume 2"));
+    expect(imported).toEqual(["/tmp/session-2.jsonl"]);
   });
 });

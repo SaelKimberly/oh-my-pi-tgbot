@@ -8,17 +8,14 @@ import type { TelegramBotCommand } from "../core/types";
 import type { TelegramClient } from "./telegram-client";
 
 export const OWNER_COMMANDS: TelegramBotCommand[] = [
-  { command: "start", description: "🚀 Главное меню и статус" },
-  { command: "new", description: "🧹 Новый диалог (текущий в архив)" },
-  { command: "newproject", description: "📁 Новый проект в папке и сессия в нём" },
-  { command: "resume", description: "🕘 Вернуться к прошлому диалогу" },
-  { command: "import", description: "📥 Продолжить локальную сессию OMP" },
-  { command: "model", description: "🎯 Сменить модель LLM" },
-  { command: "thinking", description: "🧠 Уровень размышлений (thinking)" },
-  { command: "mode", description: "🛡 Режим аппрува инструментов" },
-  { command: "status", description: "📊 Статус сессии и расход токенов" },
-  { command: "cancel", description: "🛑 Прервать текущую задачу" },
-  { command: "help", description: "📖 Полное руководство и команды" },
+  { command: "start", description: "🚀 Главное меню" },
+  { command: "new", description: "🧹 Новый диалог" },
+  { command: "resume", description: "🕘 Сессии проекта" },
+  { command: "model", description: "🎯 Модель" },
+  { command: "settings", description: "⚙️ Настройки диалога" },
+  { command: "status", description: "📊 Статус и токены" },
+  { command: "cancel", description: "⏹ Остановить и очистить очередь" },
+  { command: "help", description: "📖 Команды и справка" },
 ];
 
 export async function setBotCommands(client: TelegramClient, config: BotConfig): Promise<boolean> {

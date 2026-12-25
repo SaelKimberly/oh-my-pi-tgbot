@@ -79,9 +79,17 @@ export interface TelegramMessageEntity {
   custom_emoji_id?: string;
 }
 
+export interface TelegramMessageQuote {
+  text: string;
+  position?: number;
+  is_manual?: boolean;
+  entities?: TelegramMessageEntity[];
+}
+
 export interface TelegramMessage {
   message_id: number;
   message_thread_id?: number;
+  is_topic_message?: boolean;
   from?: TelegramUser;
   sender_chat?: TelegramChat;
   date: number;
@@ -89,6 +97,7 @@ export interface TelegramMessage {
   forward_from?: TelegramUser;
   forward_from_chat?: TelegramChat;
   reply_to_message?: TelegramMessage;
+  quote?: TelegramMessageQuote;
   text?: string;
   entities?: TelegramMessageEntity[];
   ephemeral_message_id?: number;
@@ -106,6 +115,7 @@ export interface TelegramInlineKeyboardButton {
   text: string;
   url?: string;
   callback_data?: string;
+  copy_text?: { text: string };
   style?: "primary" | "success" | "danger";
   disabled?: Record<string, never>;
 }
@@ -296,6 +306,18 @@ export type OmpStreamEvent =
 // Session State & Chat Session Info
 // ==========================================
 
+export type ProgressMode = "full" | "compact" | "minimal";
+export type TurnStatus = "done" | "stopped" | "error" | "blocked" | "truncated";
+
+export interface QueuedPrompt {
+  id: string;
+  prompt: string;
+  userId: number;
+  username?: string;
+  messageId?: number;
+  createdAt: number;
+}
+
 export interface ChatSessionState {
   sessionKey: string;
   chatId: number;
@@ -318,6 +340,11 @@ export interface ChatSessionState {
   pendingForkCwd?: string;
   /** Project root chosen for this conversation (empty => chat workspace / detached). */
   projectCwd?: string;
+  /** In-memory UI preferences; reset on bot restart. */
+  progressMode: ProgressMode;
+  statusReactions: boolean;
+  quietUpdates: boolean;
+  queuedPrompts: QueuedPrompt[];
   currentProcessAbortController?: AbortController;
 }
 

@@ -7,7 +7,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { BotConfig } from "../core/config";
-import type { ChatSessionState, OmpModelInfo, OmpStreamEvent } from "../core/types";
+import type {
+  ChatSessionState,
+  OmpModelInfo,
+  OmpStreamEvent,
+  ProgressMode,
+  QueuedPrompt,
+  TurnStatus,
+} from "../core/types";
 import type { TelegramStreamConsumer } from "./streamer";
 import {
   archiveSessionDir,
@@ -28,6 +35,8 @@ import {
 export function makeSessionKey(chatId: number, threadId?: number): string {
   return `${chatId}:${threadId ?? 0}`;
 }
+
+export const MAX_QUEUED_PROMPTS = 5;
 
 function redactSensitive(text: string): string {
   return text
@@ -302,6 +311,10 @@ export class AgentBridge {
             totalTokens: 0,
             totalCost: 0,
             isRunning: false,
+            progressMode: "full",
+            statusReactions: false,
+            quietUpdates: false,
+            queuedPrompts: [],
           };
           this.sessions.set(sessionKey, created);
           return created;
@@ -345,6 +358,7 @@ export class AgentBridge {
       session.pendingForkPath = undefined;
       session.pendingForkCwd = undefined;
       session.projectCwd = undefined;
+      session.queuedPrompts = [];
       return true;
     }
     return true;
@@ -459,12 +473,115 @@ export class AgentBridge {
   }
 
   cancelTask(chatId: number, threadId?: number): boolean {
+    return this.cancelActiveAndQueue(chatId, threadId).active;
+  }
+
+  /** Abort the active run and clear pending prompts for this session. */
+  cancelActiveAndQueue(
+    chatId: number,
+    threadId?: number,
+  ): { active: boolean; cleared: number } {
     const session = this.getSession(chatId, threadId);
+    let active = false;
     if (session?.isRunning && session.currentProcessAbortController) {
       session.currentProcessAbortController.abort();
-      return true;
+      active = true;
     }
-    return false;
+    const cleared = session?.queuedPrompts.length ?? 0;
+    if (session) session.queuedPrompts = [];
+    return { active, cleared };
+  }
+
+  /** Atomically reserve an idle session before starting a prompt. */
+  reservePrompt(chatId: number, threadId?: number): boolean {
+    const session = this.getSession(chatId, threadId);
+    if (!session || session.isRunning) return false;
+    session.isRunning = true;
+    return true;
+  }
+
+  /** Start now if idle, otherwise enqueue, in one synchronous decision. */
+  submitPrompt(
+    chatId: number,
+    threadId: number | undefined,
+    input: Omit<QueuedPrompt, "id" | "createdAt">,
+  ):
+    | { status: "started" }
+    | { status: "queued"; id: string; position: number; total: number }
+    | { status: "full"; max: number }
+    | { status: "invalid" } {
+    if (this.reservePrompt(chatId, threadId)) return { status: "started" };
+    return this.enqueuePrompt(chatId, threadId, input);
+  }
+
+  releasePromptReservation(chatId: number, threadId?: number): void {
+    const session = this.getSession(chatId, threadId);
+    if (session && !session.currentProcessAbortController) {
+      session.isRunning = false;
+    }
+  }
+
+  enqueuePrompt(
+    chatId: number,
+    threadId: number | undefined,
+    input: Omit<QueuedPrompt, "id" | "createdAt">,
+  ):
+    | { status: "queued"; id: string; position: number; total: number }
+    | { status: "full"; max: number }
+    | { status: "invalid" } {
+    const session = this.getSession(chatId, threadId);
+    if (!session) return { status: "invalid" };
+    if (session.queuedPrompts.length >= MAX_QUEUED_PROMPTS) {
+      return { status: "full", max: MAX_QUEUED_PROMPTS };
+    }
+    const entry: QueuedPrompt = {
+      ...input,
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+    };
+    session.queuedPrompts.push(entry);
+    return {
+      status: "queued",
+      id: entry.id,
+      position: session.queuedPrompts.length,
+      total: session.queuedPrompts.length,
+    };
+  }
+
+  dequeuePrompt(chatId: number, threadId?: number): QueuedPrompt | undefined {
+    const session = this.getSession(chatId, threadId);
+    if (!session || session.isRunning || session.queuedPrompts.length === 0) return undefined;
+    const next = session.queuedPrompts.shift();
+    if (!next) return undefined;
+    session.isRunning = true;
+    return next;
+  }
+
+  withdrawQueuedPrompt(
+    chatId: number,
+    threadId: number | undefined,
+    id: string,
+  ): { removed: boolean; remaining: number } {
+    const session = this.getSession(chatId, threadId);
+    if (!session) return { removed: false, remaining: 0 };
+    const before = session.queuedPrompts.length;
+    session.queuedPrompts = session.queuedPrompts.filter((entry) => entry.id !== id);
+    return { removed: session.queuedPrompts.length !== before, remaining: session.queuedPrompts.length };
+  }
+
+  setProgressMode(chatId: number, mode: ProgressMode, threadId?: number): void {
+    const session = this.getSession(chatId, threadId);
+    if (session) session.progressMode = mode;
+  }
+
+  setStatusReactions(chatId: number, enabled: boolean, threadId?: number): void {
+    const session = this.getSession(chatId, threadId);
+    if (session) session.statusReactions = enabled;
+  }
+
+  setQuietUpdates(chatId: number, enabled: boolean, threadId?: number): void {
+    const session = this.getSession(chatId, threadId);
+    if (session) session.quietUpdates = enabled;
   }
 
   setModel(chatId: number, model: string, threadId?: number): void {
@@ -499,6 +616,7 @@ export class AgentBridge {
     prompt: string,
     streamer: TelegramStreamConsumer,
     threadId?: number,
+    options?: { reserved?: boolean },
   ): Promise<void> {
     if (prompt.length > this.config.maxInputChars) {
       throw new Error(`Message exceeds the ${this.config.maxInputChars}-character limit.`);
@@ -508,11 +626,11 @@ export class AgentBridge {
     }
     const session = await this.getOrCreateSession(chatId, userId, username, threadId);
 
-    if (session.isRunning) {
+    if (session.isRunning && !options?.reserved) {
       throw new Error("Another agent task is already running in this chat. Send /cancel to stop it.");
     }
 
-    session.isRunning = true;
+    if (!options?.reserved) session.isRunning = true;
     const abortController = new AbortController();
     session.currentProcessAbortController = abortController;
     const turnStartedAt = Date.now();
@@ -532,7 +650,16 @@ export class AgentBridge {
       }
     }
 
-    const ompBin = await this.resolveOmpExecutable();
+    let ompBin: string;
+    try {
+      ompBin = await this.resolveOmpExecutable();
+    } catch (err) {
+      if (session.currentProcessAbortController === abortController) {
+        session.isRunning = false;
+        session.currentProcessAbortController = undefined;
+      }
+      throw err;
+    }
 
     // A pending fork from /import: run omp with --fork <local session> once so
     // it creates a fresh session in this chat's session dir while only reading
@@ -587,6 +714,8 @@ export class AgentBridge {
     let hasStreamedText = false;
     let stderrOutput = "";
     let nonJsonStdout = "";
+    let terminalStatus: TurnStatus = "done";
+    let terminalMessage: string | undefined;
 
     try {
       await streamer.start();
@@ -682,55 +811,60 @@ export class AgentBridge {
       await Promise.all([proc.exited, stderrPromise]);
 
       const exitCode = proc.exitCode;
-      if (exitCode !== 0 || !hasStreamedText) {
+      if (abortController.signal.aborted) {
+        terminalStatus = "stopped";
+        terminalMessage = "Задача прервана пользователем.";
+      } else if (exitCode !== 0 || !hasStreamedText) {
         const fullError = (stderrOutput + "\n" + nonJsonStdout).trim();
-        if (fullError && !abortController.signal.aborted) {
+        terminalStatus = "error";
+        if (fullError) {
           console.error(`[OMP Process Exit ${exitCode}]:`, redactSensitive(fullError).slice(0, 4000));
-          let userHint = '<tg-emoji emoji-id="5305423313764363203">🤫</tg-emoji> <i>Проверьте авторизацию в OMP или укажите API-ключ в .env.</i>';
-          if (fullError.includes("403") || fullError.includes("Cloud Code Assist")) {
-            userHint = '<tg-emoji emoji-id="5305423313764363203">🤫</tg-emoji> <b>Google Cloud Code Assist (403):</b> <i>Исчерпан дневной лимит запросов Google Antigravity (Quota Limit) или IP сервера временно заблокирован Google. Смените модель через /model или укажите API-ключ в .env.</i>';
-          }
-          streamer.onTextDelta(
-            `\n\n<blockquote><tg-emoji emoji-id="5350400112503845756">🔥</tg-emoji> <b>Ошибка провайдера OMP.</b> Подробности записаны в журнал сервера.</blockquote>\n\n${userHint}`,
-          );
-        } else if (!hasStreamedText && !abortController.signal.aborted) {
-          streamer.onTextDelta(
-            '\n\n<blockquote><tg-emoji emoji-id="5350400112503845756">🔥</tg-emoji> <b>Агент завершил работу без ответа.</b>\nВозможно, исчерпан лимит запросов текущей модели. Попробуйте сменить модель через /model.</blockquote>',
-          );
+          terminalMessage = fullError.includes("403") || fullError.includes("Cloud Code Assist")
+            ? "Провайдер вернул 403. Смените модель через /model или проверьте API-ключ в .env."
+            : "Проверьте авторизацию OMP или укажите API-ключ в .env.";
+        } else {
+          terminalMessage = hasStreamedText
+            ? "Процесс агента завершился с ошибкой. Проверьте журнал сервера."
+            : "Агент завершил работу без ответа. Попробуйте сменить модель через /model.";
         }
       }
     } catch (err: unknown) {
       if (abortController.signal.aborted) {
-        streamer.onTextDelta("\n\n<i>⛔ Задача прервана пользователем.</i>");
+        terminalStatus = "stopped";
+        terminalMessage = "Задача прервана пользователем.";
       } else {
         console.error("OMP execution error:", err instanceof Error ? err.message : String(err));
-        streamer.onTextDelta(
-          '\n\n<blockquote><tg-emoji emoji-id="5350400112503845756">🔥</tg-emoji> <b>Системная ошибка агента.</b> Подробности записаны в журнал сервера.</blockquote>',
-        );
+        terminalStatus = "error";
+        terminalMessage = "Системная ошибка агента. Подробности записаны в журнал сервера.";
       }
     } finally {
-      if (session.currentProcessAbortController === abortController) {
-        session.isRunning = false;
-        session.currentProcessAbortController = undefined;
-      }
-      if (!session.lastResolvedThinkingLevel) {
-        const fallback = await readLatestThinkingLevel(session.sessionDir);
-        if (fallback) {
-          session.lastResolvedThinkingLevel = fallback.level;
-          session.lastThinkingConfigured = fallback.configured;
+      try {
+        if (!session.lastResolvedThinkingLevel) {
+          const fallback = await readLatestThinkingLevel(session.sessionDir);
+          if (fallback) {
+            session.lastResolvedThinkingLevel = fallback.level;
+            session.lastThinkingConfigured = fallback.configured;
+          }
+        }
+        if (typeof streamer.setFooterMeta === "function") {
+          streamer.setFooterMeta({
+            durationMs: Date.now() - turnStartedAt,
+            tokens: Math.max(0, session.totalTokens - tokensBefore),
+            cost: Math.max(0, session.totalCost - costBefore),
+            model: session.model || this.config.defaultModel || undefined,
+            thinking: session.lastResolvedThinkingLevel,
+            thinkingAuto: session.lastThinkingConfigured === "auto",
+            status: terminalStatus,
+            statusMessage: terminalMessage,
+          });
+        }
+        await streamer.finalize();
+      } finally {
+        if (session.currentProcessAbortController === abortController) {
+          session.isRunning = false;
+          session.currentProcessAbortController = undefined;
         }
       }
-      if (typeof streamer.setFooterMeta === "function") {
-        streamer.setFooterMeta({
-          durationMs: Date.now() - turnStartedAt,
-          tokens: Math.max(0, session.totalTokens - tokensBefore),
-          cost: Math.max(0, session.totalCost - costBefore),
-          model: session.model || this.config.defaultModel || undefined,
-          thinking: session.lastResolvedThinkingLevel,
-          thinkingAuto: session.lastThinkingConfigured === "auto",
-        });
-      }
-      await streamer.finalize();
     }
   }
 

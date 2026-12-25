@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { MessageHandler } from "../src/bot/handlers";
 import { loadConfig } from "../src/core/config";
 import type { TelegramClient } from "../src/bot/telegram-client";
@@ -25,20 +26,28 @@ function makeHandler(overrides?: {
   models?: OmpModelInfo[];
   config?: ReturnType<typeof loadConfig>;
   archived?: Array<{ archiveId: string; summary: Record<string, unknown> }>;
+  localSession?: { path: string; id: string; title: string; cwd: string; modified: Date; messageCount: number };
   projects?: Array<{ cwd: string; name: string; lastUsed: Date; sessionCount: number }>;
   promptOutput?: string;
   failCreateTopic?: boolean;
+  holdPrompt?: Promise<void>;
+  onPromptStart?: () => void;
+  failEphemeral?: boolean;
 }) {
   const sent: Array<{ chatId: number; text: string; options?: Record<string, unknown> }> = [];
   const edits: Array<{ messageId: number; text: string; options?: Record<string, unknown> }> = [];
-  const ephemeralEdits: Array<{ chatId: number; receiverId: number; ephemeralId: number; text: string }> = [];
+  const ephemeralEdits: Array<{ chatId: number; receiverId: number; ephemeralId: number; text: string; options?: Record<string, unknown> }> = [];
   const ephemeralDeletes: Array<{ chatId: number; receiverId: number; ephemeralId: number }> = [];
   const answers: Array<{ id: string; text?: string }> = [];
+  const documents: Array<{ chatId: number; filePath: string; filename: string; caption?: string }> = [];
   const calls: string[] = [];
   let lastPromptCall: { chatId: number; prompt: string } | undefined;
 
   const client = {
     sendMessage: async (chatId: number, text: string, options?: Record<string, unknown>) => {
+      if (options?.ephemeral_message_parameters && overrides?.failEphemeral) {
+        throw new Error("ephemeral delivery rejected");
+      }
       sent.push({ chatId, text, options });
       return { message_id: sent.length, date: 0, chat: { id: chatId, type: "private" } };
     },
@@ -66,8 +75,10 @@ function makeHandler(overrides?: {
       receiverId: number,
       ephemeralId: number,
       text: string,
+      options?: Record<string, unknown>,
     ) => {
-      ephemeralEdits.push({ chatId, receiverId, ephemeralId, text });
+      if (overrides?.failEphemeral) throw new Error("ephemeral edit rejected");
+      ephemeralEdits.push({ chatId, receiverId, ephemeralId, text, options });
       return true;
     },
     deleteEphemeralMessage: async (chatId: number, receiverId: number, ephemeralId: number) => {
@@ -80,6 +91,15 @@ function makeHandler(overrides?: {
     sendMessageDraft: async () => true,
     sendRichMessage: async () => {
       throw new Error("rich messages unavailable in test");
+    },
+    sendLocalDocument: async (
+      chatId: number,
+      filePath: string,
+      filename: string,
+      caption?: string,
+    ) => {
+      documents.push({ chatId, filePath, filename, caption });
+      return { message_id: 99, date: 0, chat: { id: chatId, type: "private" } };
     },
   } as unknown as TelegramClient;
 
@@ -97,6 +117,10 @@ function makeHandler(overrides?: {
     totalTokens: 0,
     totalCost: 0,
     isRunning: false,
+    progressMode: "full",
+    statusReactions: false,
+    quietUpdates: false,
+    queuedPrompts: [],
   };
 
   const bridge = {
@@ -114,7 +138,85 @@ function makeHandler(overrides?: {
       calls.push(`setModel:${selector}`);
       session.model = selector;
     },
-    setThinkingLevel: () => undefined,
+    setApprovalMode: (_chatId: number, mode: string) => {
+      session.approvalMode = mode;
+    },
+    setThinkingLevel: (_chatId: number, level: string) => {
+      session.thinkingLevel = level;
+    },
+    reservePrompt: () => {
+      if (session.isRunning) return false;
+      session.isRunning = true;
+      return true;
+    },
+    releasePromptReservation: () => {
+      session.isRunning = false;
+    },
+    enqueuePrompt: (
+      _chatId: number,
+      _threadId: number | undefined,
+      input: { prompt: string; userId: number; username?: string; messageId?: number },
+    ) => {
+      const queue = session.queuedPrompts as Array<Record<string, unknown>>;
+      if (queue.length >= 5) return { status: "full", max: 5 };
+      const entry = {
+        ...input,
+        id: `q-${queue.length + 1}`,
+        createdAt: Date.now(),
+      };
+      queue.push(entry);
+      return { status: "queued", id: entry.id, position: queue.length, total: queue.length };
+    },
+    submitPrompt: (
+      _chatId: number,
+      _threadId: number | undefined,
+      input: { prompt: string; userId: number; username?: string; messageId?: number },
+    ) => {
+      if (!session.isRunning) {
+        session.isRunning = true;
+        return { status: "started" };
+      }
+      const queue = session.queuedPrompts as Array<Record<string, unknown>>;
+      if (queue.length >= 5) return { status: "full", max: 5 };
+      const entry = {
+        ...input,
+        id: `q-${queue.length + 1}`,
+        createdAt: Date.now(),
+      };
+      queue.push(entry);
+      return { status: "queued", id: entry.id, position: queue.length, total: queue.length };
+    },
+    dequeuePrompt: () => {
+      if (session.isRunning) return undefined;
+      const queue = session.queuedPrompts as Array<Record<string, unknown>>;
+      const next = queue.shift();
+      if (!next) return undefined;
+      session.isRunning = true;
+      return next;
+    },
+    withdrawQueuedPrompt: (_chatId: number, _threadId: number | undefined, id: string) => {
+      const queue = session.queuedPrompts as Array<{ id: string }>;
+      const before = queue.length;
+      session.queuedPrompts = queue.filter((entry) => entry.id !== id);
+      return { removed: session.queuedPrompts.length !== before, remaining: session.queuedPrompts.length };
+    },
+    cancelActiveAndQueue: () => {
+      const active = Boolean(session.isRunning);
+      session.isRunning = false;
+      const queue = session.queuedPrompts as Array<unknown>;
+      const cleared = queue.length;
+      session.queuedPrompts = [];
+      return { active, cleared };
+    },
+    setProgressMode: (_chatId: number, mode: string) => {
+      session.progressMode = mode;
+    },
+    setStatusReactions: (_chatId: number, enabled: boolean) => {
+      session.statusReactions = enabled;
+    },
+    setQuietUpdates: (_chatId: number, enabled: boolean) => {
+      session.quietUpdates = enabled;
+    },
     executePrompt: async (
       _chatId: number,
       _userId: number,
@@ -127,12 +229,20 @@ function makeHandler(overrides?: {
       },
     ) => {
       lastPromptCall = { chatId: ownerId, prompt };
-      if (overrides?.promptOutput && streamerArg) {
-        await streamerArg.start?.();
-        streamerArg.onTextDelta?.(overrides.promptOutput);
-        await streamerArg.finalize?.();
+      try {
+        overrides?.onPromptStart?.();
+        if (overrides?.holdPrompt) await overrides.holdPrompt;
+        if (overrides?.promptOutput && streamerArg) {
+          await streamerArg.start?.();
+          streamerArg.onTextDelta?.(overrides.promptOutput);
+          await streamerArg.finalize?.();
+        }
+      } finally {
+        session.isRunning = false;
       }
     },
+    findLocalSession: async () => overrides?.localSession,
+    resumeArchivedSession: async () => overrides?.archived?.[0]?.summary,
     importLocalSession: async () => ({
       path: "/tmp/local.jsonl",
       id: "local-1",
@@ -162,6 +272,7 @@ function makeHandler(overrides?: {
     ephemeralEdits,
     ephemeralDeletes,
     answers,
+    documents,
     calls,
     session,
     lastPrompt: () => lastPromptCall,
@@ -269,7 +380,10 @@ describe("Quick action reply keyboard", () => {
     };
     expect(markup.is_persistent).toBe(true);
     expect(markup.resize_keyboard).toBe(true);
-    expect(markup.keyboard[0][0]).toMatchObject({ text: "🆕 Новый", style: "success" });
+    expect(markup.keyboard[0][0]).toMatchObject({ text: "🆕 Новый" });
+    expect(markup.keyboard[0][0].style).toBeUndefined();
+    expect(markup.keyboard[1][0]).toMatchObject({ text: "🎯 Модель" });
+    expect(markup.keyboard[1][0].style).toBeUndefined();
     expect(markup.keyboard[2][0]).toMatchObject({ text: "⏹ Стоп", style: "danger" });
 
     const pressed = makeHandler();
@@ -391,6 +505,32 @@ describe("Private-chat topics", () => {
     expect(topicMessage?.text).toContain("/tmp/omp-tg-");
     expect(sent.some((entry) => entry.text.includes("Новый диалог создан"))).toBe(true);
     await fs.rm(String(session.projectCwd), { recursive: true, force: true });
+  });
+
+  test("new private topic is named after the chosen project", async () => {
+    const config = loadConfig({
+      telegramToken: "mock",
+      botOwnerId: ownerId,
+      enablePrivateTopics: true,
+    });
+    const projects = [
+      {
+        cwd: "/home/user/oss/demo",
+        name: "demo",
+        lastUsed: new Date("2026-12-24T10:00:00Z"),
+        sessionCount: 2,
+      },
+    ];
+    const { handler, sent, calls } = makeHandler({ config, projects });
+
+    await handler.handleMessage(ownerMessage("/new"));
+    const pickerMarkup = sent[0].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ callback_data?: string }>>;
+    };
+    await handler.handleCallbackQuery(callbackQuery(pickerMarkup.inline_keyboard[0][0].callback_data!));
+
+    expect(calls.some((entry) => entry === "createForumTopic:📁 demo")).toBe(true);
+    expect(sent.some((entry) => entry.options?.message_thread_id === 77)).toBe(true);
   });
 });
 
@@ -589,8 +729,10 @@ describe("Paged reply navigation", () => {
     const mid = (edits[0].options?.reply_markup as {
       inline_keyboard: Array<Array<{ text: string; callback_data?: string; style?: string }>>;
     }).inline_keyboard[0];
-    expect(mid[0]).toMatchObject({ text: "◀", callback_data: `pgm:${id}:0`, style: "primary" });
-    expect(mid[1]).toMatchObject({ text: "▶", callback_data: `pgm:${id}:2`, style: "primary" });
+    expect(mid[0]).toMatchObject({ text: "◀", callback_data: `pgm:${id}:0` });
+    expect(mid[0].style).toBeUndefined();
+    expect(mid[1]).toMatchObject({ text: "▶", callback_data: `pgm:${id}:2` });
+    expect(mid[1].style).toBeUndefined();
 
     await handler.handleCallbackQuery(callbackQuery(`pgm:${id}:2`));
     const last = (edits[edits.length - 1].options?.reply_markup as {
@@ -601,5 +743,268 @@ describe("Paged reply navigation", () => {
 
     await handler.handleCallbackQuery(callbackQuery("pgm:deadbeef:0"));
     expect(answers[answers.length - 1].text).toBe("Сообщение устарело. Задайте вопрос заново.");
+  });
+});
+
+describe("P0 privacy, callbacks, queue, and terminal states", () => {
+  test("ephemeral failure in a group never falls back to a public message or edit", async () => {
+    const archived = [
+      { archiveId: "archive-1", summary: { path: "/tmp/1.jsonl", id: "1", title: "One", cwd: "/tmp", modified: new Date(), messageCount: 1 } },
+    ];
+    const { handler, sent, edits } = makeHandler({ archived, failEphemeral: true });
+
+    await handler.handleMessage(ownerMessage("/resume", -100500, 42));
+    expect(sent).toHaveLength(0);
+    expect(edits).toHaveLength(0);
+
+    const query = callbackQuery("pg:resume:0", -100500, 42);
+    query.message!.ephemeral_message_id = 88;
+    await handler.handleCallbackQuery(query);
+    expect(sent).toHaveLength(0);
+    expect(edits).toHaveLength(0);
+
+    const statusQuery = callbackQuery("cmd_status", -100500, 42);
+    statusQuery.message!.ephemeral_message_id = 88;
+    await handler.handleCallbackQuery(statusQuery);
+    expect(sent).toHaveLength(0);
+    expect(edits).toHaveLength(0);
+
+    const typed = makeHandler({
+      archived: [
+        {
+          archiveId: "archive-1",
+          summary: { path: "/tmp/1.jsonl", id: "1", title: "One", cwd: "/tmp", modified: new Date(), messageCount: 1 },
+        },
+      ],
+      localSession: { path: "/tmp/local.jsonl", id: "local", title: "Local", cwd: "/tmp", modified: new Date(), messageCount: 1 },
+      failEphemeral: true,
+    });
+    await typed.handler.handleMessage(ownerMessage("/resume One", -100500, 42));
+    await typed.handler.handleMessage(ownerMessage("/resume missing", -100500, 42));
+    await typed.handler.handleMessage(ownerMessage("/import /tmp/local.jsonl", -100500, 42));
+    expect(typed.sent).toHaveLength(0);
+    expect(typed.edits).toHaveLength(0);
+  });
+
+  test("callback selections edit the picker in place and neutral close/pager buttons", async () => {
+    const { handler, sent, edits, session } = makeHandler();
+
+    await handler.handleCallbackQuery(callbackQuery("set_mode:write"));
+    expect(session.approvalMode).toBe("write");
+    expect(sent).toHaveLength(0);
+    expect(edits[0].text).toContain("Запись без команд (write)");
+
+    await handler.handleCallbackQuery(callbackQuery("thinking:high"));
+    expect(session.thinkingLevel).toBe("high");
+    expect(sent).toHaveLength(0);
+    expect(edits[edits.length - 1].text).toContain("high");
+
+    await handler.handleCallbackQuery(callbackQuery("cmd_status"));
+    expect(sent).toHaveLength(0);
+    expect(edits[edits.length - 1].text).toContain("Возраст диалога");
+
+    await handler.handleCallbackQuery(callbackQuery("cmd_resume"));
+    expect(sent).toHaveLength(0);
+    expect(edits[edits.length - 1].text).toContain("Сессии проекта");
+
+    await handler.handleCallbackQuery(callbackQuery("cmd_import"));
+    expect(sent).toHaveLength(0);
+    expect(edits[edits.length - 1].text).toContain("Локальные сессии OMP");
+  });
+
+  test("stale model callback reports via picker notice without a second answer", async () => {
+    const { handler, sent, answers } = makeHandler({ models: [] });
+    const key = (
+      handler as unknown as { registerModelCallback(selector: string): string }
+    ).registerModelCallback("missing/model");
+
+    await handler.handleCallbackQuery(callbackQuery(`model:${key}`));
+
+    expect(answers).toHaveLength(1);
+    expect(answers[0].text).toBe("Переключаю модель…");
+    expect(sent.some((entry) => entry.text.includes("Модель больше недоступна"))).toBe(true);
+  });
+
+  test("busy prompt queues, offers withdraw, and drains in FIFO order", async () => {
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const { handler, sent, edits, session, lastPrompt } = makeHandler({
+      holdPrompt: hold.promise,
+      onPromptStart: started.resolve,
+    });
+
+    const first = handler.handleMessage(ownerMessage("first"));
+    await started.promise;
+    expect(session.isRunning).toBe(true);
+
+    await handler.handleMessage(ownerMessage("second"));
+    const ack = sent.find((entry) => entry.text.includes("В очереди #1"));
+    expect(ack).toBeDefined();
+    expect((session.queuedPrompts as unknown[]).length).toBe(1);
+
+    const ackMarkup = ack!.options?.reply_markup as {
+      inline_keyboard: Array<Array<{ callback_data?: string }>>;
+    };
+    const withdraw = ackMarkup.inline_keyboard[0][0].callback_data!;
+    await handler.handleCallbackQuery(callbackQuery(withdraw));
+    expect((session.queuedPrompts as unknown[]).length).toBe(0);
+    expect(edits.some((entry) => entry.text.includes("убран из очереди"))).toBe(true);
+
+    hold.resolve();
+    await first;
+    expect(lastPrompt()?.prompt).toBe("first");
+  });
+
+  test("queued prompt runs after the active prompt when not withdrawn", async () => {
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const { handler, session, lastPrompt } = makeHandler({
+      holdPrompt: hold.promise,
+      onPromptStart: started.resolve,
+    });
+
+    const first = handler.handleMessage(ownerMessage("first"));
+    await started.promise;
+    await handler.handleMessage(ownerMessage("second"));
+    hold.resolve();
+    await first;
+    expect(lastPrompt()?.prompt).toBe("second");
+    expect((session.queuedPrompts as unknown[]).length).toBe(0);
+  });
+
+  test("queue is capped and /cancel reports the cleared queue", async () => {
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const { handler, sent, session } = makeHandler({
+      holdPrompt: hold.promise,
+      onPromptStart: started.resolve,
+    });
+
+    const first = handler.handleMessage(ownerMessage("first"));
+    await started.promise;
+    for (let i = 2; i <= 7; i++) {
+      await handler.handleMessage(ownerMessage(`queued ${i}`));
+    }
+    expect(sent.some((entry) => entry.text.includes("Очередь заполнена (5)"))).toBe(true);
+    expect((session.queuedPrompts as unknown[]).length).toBe(5);
+
+    await handler.handleMessage(ownerMessage("/cancel"));
+    expect(sent.some((entry) => entry.text.includes("Из очереди удалено: 5"))).toBe(true);
+    expect((session.queuedPrompts as unknown[]).length).toBe(0);
+    hold.resolve();
+    await first;
+  });
+
+  test("start is a compact action card and settings edits in place", async () => {
+    const { handler, sent, edits, session } = makeHandler();
+    await handler.handleMessage(ownerMessage("/start"));
+    expect(sent[0].text).toContain("OMP Agent");
+    const rows = (sent[0].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; style?: string }>>;
+    }).inline_keyboard;
+    expect(rows).toHaveLength(3);
+    expect(rows.flat().every((button) => button.style === undefined)).toBe(true);
+    expect(sent[0].text).not.toContain("Сбросить контекст");
+
+    await handler.handleMessage(ownerMessage("/settings"));
+    expect(sent[sent.length - 1].text).toContain("Настройки диалога");
+    await handler.handleCallbackQuery(callbackQuery("settings:display"));
+    const displayMarkup = edits[0].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+    };
+    const displayButtons = displayMarkup.inline_keyboard.flat();
+    expect(displayButtons.find((button) => button.text.includes("Подробно"))?.text).toBe(
+      "✓ Подробно (full)",
+    );
+    expect(displayButtons.some((button) => button.text.includes("Компактно (compact)"))).toBe(true);
+    await handler.handleCallbackQuery(callbackQuery("settings:progress:compact"));
+    expect(session.progressMode).toBe("compact");
+    const compactMarkup = edits[edits.length - 1].options?.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string }>>;
+    };
+    expect(compactMarkup.inline_keyboard.flat().some((button) => button.text === "✓ Компактно (compact)")).toBe(
+      true,
+    );
+    await handler.handleCallbackQuery(callbackQuery("settings:notify"));
+    await handler.handleCallbackQuery(callbackQuery("settings:quiet:on"));
+    expect(session.quietUpdates).toBe(true);
+    expect(edits[edits.length - 1].options?.disable_notification).toBe(true);
+  });
+
+  test("/status uses honest age label and quiet updates when enabled", async () => {
+    const { handler, sent, session } = makeHandler();
+    session.quietUpdates = true;
+    await handler.handleMessage(ownerMessage("/status"));
+    expect(sent[0].text).toContain("Возраст диалога");
+    expect(sent[0].text).toContain("Рабочая папка");
+    expect(sent[0].options?.disable_notification).toBe(true);
+  });
+
+  test("workspace browser lists files, copies paths, downloads, and exports sessions", async () => {
+    const root = await fs.mkdtemp("/tmp/omp-tg-ws-");
+    try {
+      await fs.mkdir(path.join(root, "sub"), { recursive: true });
+      await fs.writeFile(path.join(root, "sub", "file.txt"), "hello");
+      const sessionDir = path.join(root, "session");
+      await fs.mkdir(sessionDir, { recursive: true });
+      await fs.writeFile(path.join(sessionDir, "dialog.jsonl"), '{"type":"session"}\n');
+
+      const { handler, sent, edits, documents, session } = makeHandler();
+      session.projectCwd = root;
+      session.workspaceDir = root;
+      session.sessionDir = sessionDir;
+
+      await handler.handleMessage(ownerMessage("/workspace"));
+      expect(sent[0].text).toContain("Файлы проекта");
+      const rows = (sent[0].options?.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string; copy_text?: { text: string } }>>;
+      }).inline_keyboard;
+      const dirButton = rows.flat().find((button) => button.text.includes("sub"));
+      expect(dirButton?.callback_data?.startsWith("ws:dir:")).toBe(true);
+
+      await handler.handleCallbackQuery(callbackQuery(dirButton!.callback_data!));
+      expect(edits[0].text).toContain(path.join(root, "sub"));
+      const nestedRows = (edits[0].options?.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string; copy_text?: { text: string } }>>;
+      }).inline_keyboard;
+      const fileButton = nestedRows.flat().find((button) => button.text.includes("file.txt"));
+      const copyButton = nestedRows.flat().find((button) => button.copy_text);
+      expect(fileButton?.callback_data?.startsWith("ws:dl:")).toBe(true);
+      expect(copyButton?.copy_text?.text).toBe(path.join(root, "sub", "file.txt"));
+
+      await handler.handleCallbackQuery(callbackQuery(fileButton!.callback_data!));
+      expect(documents).toHaveLength(1);
+      expect(documents[0].filePath.endsWith("file.txt")).toBe(true);
+
+      await handler.handleMessage(ownerMessage("/export"));
+      expect(documents.some((entry) => entry.filename === "dialog.jsonl")).toBe(true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("workspace stays owner-DM only; artifacts send files and are stripped from answer", async () => {
+    const group = makeHandler();
+    await group.handler.handleMessage(ownerMessage("/workspace", -100500, 42));
+    expect(group.sent[0].options?.ephemeral_message_parameters).toBeDefined();
+    expect(group.sent[0].text).toContain("только в личном чате");
+
+    const root = await fs.mkdtemp("/tmp/omp-tg-art-");
+    try {
+      const filePath = path.join(root, "note.txt");
+      await fs.writeFile(filePath, "artifact");
+      const { handler, sent, documents, session } = makeHandler({
+        promptOutput: `Answer\n\n[SEND_FILE:note.txt|caption]`,
+      });
+      session.projectCwd = root;
+      session.workspaceDir = root;
+      await handler.handleMessage(ownerMessage("send it"));
+      expect(documents).toHaveLength(1);
+      expect(documents[0].filePath.endsWith("note.txt")).toBe(true);
+      expect(documents[0].caption).toBe("caption");
+      expect(sent.some((entry) => entry.text.includes("SEND_FILE"))).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 });

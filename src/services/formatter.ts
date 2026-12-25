@@ -14,8 +14,8 @@ export const CUSTOM_EMOJI_TAG_RE = /<tg-emoji\s+emoji-id="([^"]+)">([\s\S]*?)<\/
 // Matches valid Telegram HTML tags to preserve them during escaping
 const VALID_TG_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?)>/gi;
 
-// Rich messages additionally support block-level tags such as <footer> and <details>.
-const VALID_RICH_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?|footer|details|summary|cite)>/gi;
+// Rich messages additionally support block-level tags such as <footer>, <details>, and <br>.
+const VALID_RICH_TAG_RE = /<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote(?:\s+expandable)?|a(?:\s+href="[^"]*")?|tg-emoji(?:\s+emoji-id="[^"]*")?|tg-time(?:\s+unix="\d+"(?:\s+format="[^"]*")?)?|footer|details|summary|cite|br\s*\/?)>/gi;
 
 // Strictly allowed Telegram reactions
 export const ALLOWED_REACTION_EMOJIS = new Set(["❤", "❤️", "👍", "🔥", "👎"]);
@@ -216,6 +216,168 @@ export function tgTime(unixSeconds: number, format: string, fallback: string): s
   return `<tg-time unix="${Math.floor(unixSeconds)}" format="${escapeHtml(format)}">${escapeHtml(fallback)}</tg-time>`;
 }
 
+const RICH_BLOCK_TAGS: Record<string, true> = {
+  p: true,
+  h1: true,
+  h2: true,
+  h3: true,
+  h4: true,
+  h5: true,
+  h6: true,
+  pre: true,
+  footer: true,
+  ul: true,
+  ol: true,
+  li: true,
+  blockquote: true,
+  aside: true,
+  figure: true,
+  table: true,
+  details: true,
+  summary: true,
+  hr: true,
+  "tg-math-block": true,
+};
+
+function newlinesToBreaksOutsidePre(html: string): string {
+  const parts = html.split(/(<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>)/gi);
+  return parts
+    .map((part, index) => (index % 2 === 1 ? part : part.replace(/\r?\n/g, "<br>")))
+    .join("");
+}
+
+function normalizeRichBlock(block: string): string {
+  const quote = block.match(/^(<blockquote(?:\s+expandable)?>)([\s\S]*)(<\/blockquote>)$/i);
+  if (!quote) return block;
+  return `${quote[1]}${newlinesToBreaksOutsidePre(quote[2]).trim()}${quote[3]}`;
+}
+
+/** Keep already-built rich blocks intact while raw text gets paragraph/list layout. */
+function stashRichBlocks(html: string): { text: string; blocks: string[] } {
+  const blocks: string[] = [];
+  let out = "";
+  let pos = 0;
+  let blockStart = -1;
+  let depth = 0;
+  const tagRe = /<\/?([a-z0-9-]+)(?:\s[^>]*)?>/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = tagRe.exec(html)) !== null) {
+    const raw = match[0];
+    const name = match[1].toLowerCase();
+    const closing = raw.startsWith("</");
+    const selfClosing = /\/\s*>$/.test(raw) || name === "hr";
+
+    if (depth === 0) {
+      if (!closing && RICH_BLOCK_TAGS[name]) {
+        blockStart = match.index;
+        if (selfClosing) {
+          out += html.slice(pos, blockStart);
+          blocks.push(normalizeRichBlock(raw));
+          out += `\x01RB${blocks.length - 1}\x02`;
+          pos = match.index + raw.length;
+          blockStart = -1;
+        } else {
+          depth = 1;
+        }
+      }
+      continue;
+    }
+
+    if (!RICH_BLOCK_TAGS[name]) continue;
+    if (closing) depth--;
+    else if (!selfClosing) depth++;
+    if (depth === 0) {
+      const end = match.index + raw.length;
+      out += html.slice(pos, blockStart);
+      blocks.push(normalizeRichBlock(html.slice(blockStart, end)));
+      out += `\x01RB${blocks.length - 1}\x02`;
+      pos = end;
+      blockStart = -1;
+    }
+  }
+
+  if (depth > 0 && blockStart >= 0) {
+    out += html.slice(pos, blockStart);
+    blocks.push(normalizeRichBlock(html.slice(blockStart)));
+    out += `\x01RB${blocks.length - 1}\x02`;
+  } else {
+    out += html.slice(pos);
+  }
+  return { text: out, blocks };
+}
+
+function renderRichText(text: string): string[] {
+  const blocks: string[] = [];
+  let paragraph: string[] = [];
+  let listType: "ul" | "ol" | null = null;
+  let listItems: string[] = [];
+
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return;
+    blocks.push(`<p>${paragraph.join("<br>")}</p>`);
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!listType || listItems.length === 0) {
+      listType = null;
+      listItems = [];
+      return;
+    }
+    blocks.push(`<${listType}>${listItems.map((item) => `<li>${item}</li>`).join("")}</${listType}>`);
+    listType = null;
+    listItems = [];
+  };
+
+  for (const rawLine of text.replace(/\r\n?/g, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+
+    const unordered = trimmed.match(/^[-*+]\s+(.+)$/);
+    const ordered = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    if (unordered || ordered) {
+      flushParagraph();
+      const nextType = unordered ? "ul" : "ol";
+      if (listType && listType !== nextType) flushList();
+      listType = nextType;
+      listItems.push((unordered || ordered)![1]);
+      continue;
+    }
+
+    if (listType) {
+      if (/^(?: {2,}|\t)/.test(rawLine)) {
+        listItems[listItems.length - 1] += `<br>${trimmed}`;
+        continue;
+      }
+      flushList();
+    }
+    paragraph.push(trimmed);
+  }
+
+  flushParagraph();
+  flushList();
+  return blocks;
+}
+
+function renderRichBlocks(html: string): string {
+  const { text, blocks } = stashRichBlocks(html);
+  const rendered: string[] = [];
+  const placeholderRe = /\x01RB(\d+)\x02/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = placeholderRe.exec(text)) !== null) {
+    if (match.index > last) rendered.push(...renderRichText(text.slice(last, match.index)));
+    rendered.push(blocks[Number(match[1])] ?? "");
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) rendered.push(...renderRichText(text.slice(last)));
+  return rendered.join("\n");
+}
+
 /**
  * Converts Markdown text into Telegram HTML.
  * When `rich` is true, tables become native rich-message <table> markup and long
@@ -300,7 +462,10 @@ function convertMarkdown(markdown: string, rich: boolean): string {
   // Strips leading/trailing \n inside blockquote and adds expandable for long text
   text = text.replace(/(?:^(?:>|&gt;)[ \t]?(?:.*(?:\n|$)))+/gm, (block) => {
     const lines = block.split("\n").filter((l) => l.startsWith(">") || l.startsWith("&gt;") || l.trim() !== "");
-    const inner = lines.map((line) => line.replace(/^(?:>|&gt;)[ \t]?/, "")).join("\n").trim();
+    const inner = lines
+      .map((line) => line.replace(/^(?:>|&gt;)[ \t]?/, ""))
+      .join(rich ? "<br>" : "\n")
+      .trim();
     if (!inner) return "";
     const isLong = inner.length > 180 || inner.split("\n").length >= 4;
     const tag = isLong ? "<blockquote expandable>" : "<blockquote>";
@@ -330,7 +495,7 @@ function convertMarkdown(markdown: string, rich: boolean): string {
     text = text.replace(`\x01TB${i}\x02`, richTables[i]);
   }
 
-  return text.trim();
+  return rich ? renderRichBlocks(text.trim()) : text.trim();
 }
 
 /**

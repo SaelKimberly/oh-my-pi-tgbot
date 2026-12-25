@@ -6,11 +6,14 @@
 
 import type { TelegramClient } from "../bot/telegram-client";
 import type {
+  ProgressMode,
   TelegramInlineKeyboardButton,
   TelegramInlineKeyboardMarkup,
   TelegramMessage,
   TelegramReactionType,
+  TurnStatus,
 } from "../core/types";
+import { extractArtifactDirectives, type ArtifactRequest } from "./file-delivery";
 import {
   extractReactions,
   extractStickers,
@@ -55,6 +58,14 @@ export interface StreamerOptions {
   useDrafts?: boolean;
   /** Deliver the final private-chat answer via sendRichMessage (native tables, details). */
   useRichMessages?: boolean;
+  /** Progress verbosity; default full preserves the existing block view. */
+  progressMode?: ProgressMode;
+  /** Heartbeat interval for elapsed-time repaints (ms). */
+  heartbeatMs?: number;
+  /** Deterministic status reactions (👀 accepted, 👍 done, 👎 error). */
+  statusReactions?: boolean;
+  /** Parse explicit [SEND_FILE:path|caption] directives and expose artifacts. */
+  parseArtifacts?: boolean;
   /** Optional inline keyboard attached to the final answer. */
   finalReplyMarkup?: TelegramInlineKeyboardMarkup;
   /** Register paged HTML output; returns an id for `pgm:<id>:<page>` callbacks. */
@@ -106,6 +117,25 @@ export interface TurnFooterMeta {
   thinking?: string;
   /** True when the level was resolved from the `auto` selector. */
   thinkingAuto?: boolean;
+  /** Terminal turn state; absent means done. */
+  status?: TurnStatus;
+  /** Short user-facing reason for non-done terminal states. */
+  statusMessage?: string;
+}
+
+const STATUS_REACTION_BY_TYPE: Record<TurnStatus, string> = {
+  done: "👍",
+  stopped: "🤔",
+  error: "👎",
+  blocked: "🤔",
+  truncated: "🤔",
+};
+
+function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  return `${mins}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 // Same minimalistic thinking-level glyphs as oh-my-pi's unicode theme
@@ -168,11 +198,11 @@ export function buildPagedReplyMarkup(
 ): TelegramInlineKeyboardMarkup {
   const prev: TelegramInlineKeyboardButton =
     page > 0
-      ? { text: "◀", style: "primary", callback_data: `pgm:${id}:${page - 1}` }
+      ? { text: "◀", callback_data: `pgm:${id}:${page - 1}` }
       : { text: "◀", disabled: {} };
   const next: TelegramInlineKeyboardButton =
     page < totalPages - 1
-      ? { text: "▶", style: "primary", callback_data: `pgm:${id}:${page + 1}` }
+      ? { text: "▶", callback_data: `pgm:${id}:${page + 1}` }
       : { text: "▶", disabled: {} };
   return { inline_keyboard: [[prev, next]] };
 }
@@ -285,8 +315,13 @@ export class TelegramStreamConsumer {
   private readonly draftMode: boolean;
   private readonly draftId: number;
   private readonly useRichMessages: boolean;
+  private readonly progressMode: ProgressMode;
+  private readonly heartbeatMs: number;
+  private readonly statusReactions: boolean;
+  private readonly parseArtifacts: boolean;
   private readonly finalReplyMarkup?: TelegramInlineKeyboardMarkup;
   private readonly registerPagedMessage?: (pages: string[]) => string;
+  private readonly startedAt = Date.now();
   private draftSendFailed = false;
   private richDraftFailed = false;
 
@@ -298,14 +333,17 @@ export class TelegramStreamConsumer {
   private advisorNotes: AdvisorNote[] = [];
   private lastCodeFenceCount = 0;
   private accumulatedText = "";
-  private sentMessage: TelegramMessage | null = null;
-  private editTimer: Timer | null = null;
-  private typingTimer: Timer | null = null;
-  private isFinalized = false;
-  private lastRenderedHtml = "";
-  private footerMeta?: TurnFooterMeta;
-  private abortController = new AbortController();
-  private static globalMessageCounter = 0;
+   private sentMessage: TelegramMessage | null = null;
+   private editTimer: Timer | null = null;
+   private typingTimer: Timer | null = null;
+   private heartbeatTimer: Timer | null = null;
+   private isFinalized = false;
+   private lastRenderedHtml = "";
+   private footerMeta?: TurnFooterMeta;
+   private toolCallCount = 0;
+   private artifactRequests: ArtifactRequest[] = [];
+   private abortController = new AbortController();
+   private static globalMessageCounter = 0;
 
   constructor(options: StreamerOptions) {
     this.chatId = options.chatId;
@@ -320,19 +358,29 @@ export class TelegramStreamConsumer {
       options.isPrivateChat === true && options.useDrafts !== false && this.enableStreaming;
     this.draftId = (Date.now() % 1_000_000_000) + Math.floor(Math.random() * 1_000_000) + 1;
     this.useRichMessages = options.useRichMessages !== false;
+    this.progressMode = options.progressMode ?? "full";
+    this.heartbeatMs = options.heartbeatMs ?? 15_000;
+    this.statusReactions = options.statusReactions === true;
+    this.parseArtifacts = options.parseArtifacts === true;
     this.finalReplyMarkup = options.finalReplyMarkup;
     this.registerPagedMessage = options.registerPagedMessage;
   }
 
   async start(): Promise<void> {
     this.startTypingLoop();
+    if (this.enableStreaming) this.startHeartbeatLoop();
+    if (this.statusReactions && this.replyToMessageId) {
+      void this.client
+        .setMessageReaction(this.chatId, this.replyToMessageId, [{ type: "emoji", emoji: "👀" }])
+        .catch(() => false);
+    }
 
     if (this.draftMode) {
       try {
         await this.client.sendMessageDraft(
           this.chatId,
           this.draftId,
-          "",
+          this.progressMode === "minimal" ? "⏳ Работаю…" : "",
           {
             message_thread_id: this.messageThreadId,
             can_stop: true,
@@ -350,7 +398,7 @@ export class TelegramStreamConsumer {
       try {
         this.sentMessage = await this.client.sendMessage(
           this.chatId,
-          "⚡ <i>Thinking...</i>",
+          this.progressMode === "minimal" ? "⏳ Работаю…" : "⚡ <i>Thinking...</i>",
           {
             message_thread_id: this.messageThreadId,
             reply_to_message_id: this.replyToMessageId,
@@ -387,11 +435,27 @@ export class TelegramStreamConsumer {
     }
   }
 
+  private startHeartbeatLoop(): void {
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (this.isFinalized) return;
+      void this.renderProgress();
+    }, Math.max(10, this.heartbeatMs));
+  }
+
+  private stopHeartbeatLoop(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
   onTurnStart(): void {
     this.scheduleRender();
   }
 
   onToolStart(toolName: string, args: Record<string, unknown>, intent?: string): void {
+    this.toolCallCount++;
     this.activeToolName = toolName;
     this.activeToolIntent = intent || this.formatToolIntent(toolName, args);
     this.recordBlock(this.toolEmoji(toolName));
@@ -484,6 +548,11 @@ export class TelegramStreamConsumer {
     return this.advisorNotes.map((note) => ({ ...note }));
   }
 
+  /** Explicit file-send directives stripped from the final answer. */
+  getArtifacts(): ArtifactRequest[] {
+    return this.artifactRequests.map((artifact) => ({ ...artifact }));
+  }
+
   private toolEmoji(toolName: string): string {
     const name = toolName.toLowerCase();
     if (name === "bash" || name.includes("shell")) return "💻";
@@ -549,6 +618,38 @@ export class TelegramStreamConsumer {
     return this.footerParts().join(" · ");
   }
 
+  /** Terminal status block rendered outside the answer body. */
+  private renderStatusHtml(rich = false): string {
+    const status = this.footerMeta?.status;
+    if (!status || status === "done") return "";
+    const label =
+      status === "stopped"
+        ? "⏹ <b>Остановлено пользователем.</b>"
+        : status === "blocked"
+          ? "⛔ <b>Выполнение заблокировано.</b>"
+          : status === "truncated"
+            ? "✂️ <b>Ответ обрезан.</b>"
+            : "❌ <b>Ошибка выполнения.</b>";
+    const message = this.footerMeta?.statusMessage
+      ? `${rich ? "<br>" : "\n"}${escapeHtml(this.footerMeta.statusMessage)}`
+      : "";
+    return `<blockquote>${label}${message}</blockquote>`;
+  }
+
+  private renderStatusPlain(): string {
+    const status = this.footerMeta?.status;
+    if (!status || status === "done") return "";
+    const label =
+      status === "stopped"
+        ? "Остановлено пользователем."
+        : status === "blocked"
+          ? "Выполнение заблокировано."
+          : status === "truncated"
+            ? "Ответ обрезан."
+            : "Ошибка выполнения.";
+    return this.footerMeta?.statusMessage ? `${label} ${this.footerMeta.statusMessage}` : label;
+  }
+
   /** Render one advisor note as a colored note block (blockquote + cite in rich mode). */
   private renderAdvisorNote(note: AdvisorNote, rich: boolean): string {
     const severity = note.severity ?? "nit";
@@ -556,7 +657,7 @@ export class TelegramStreamConsumer {
     const source = note.advisor ? `${escapeHtml(note.advisor)} · ${severity}` : severity;
     const text = escapeHtml(note.note);
     if (rich) {
-      return `<blockquote>${badge} <b>Advisor · ${source}</b>\n${text}<cite>${badge} ${source}</cite></blockquote>`;
+      return `<blockquote>${badge} <b>Advisor · ${source}</b><br>${text}<cite>${badge} ${source}</cite></blockquote>`;
     }
     return `<blockquote>${badge} <b>Advisor · ${source}</b>\n${text}</blockquote>`;
   }
@@ -610,13 +711,14 @@ export class TelegramStreamConsumer {
   }
 
   /** Render a single block: thinking text or fenced code. */
-  private renderBlock(block: ActivityBlock, expanded: boolean): string {
+  private renderBlock(block: ActivityBlock, expanded: boolean, rich = false): string {
     if (block.kind === "thinking") {
       const text = block.content.trim();
       if (!text) return `${block.emoji} <i>думает…</i>`;
       const clipped =
         text.length > MAX_THINKING_CHARS ? `…${text.slice(-MAX_THINKING_CHARS)}` : text;
-      return `${block.emoji} <blockquote>${escapeHtml(clipped)}</blockquote>`;
+      const content = escapeHtml(clipped).replace(/\r?\n/g, rich ? "<br>" : "\n");
+      return `${block.emoji} <blockquote>${content}</blockquote>`;
     }
     if (block.kind === "code") {
       const code = block.content.replace(/\n$/, "");
@@ -636,8 +738,27 @@ export class TelegramStreamConsumer {
    */
   private buildProgressHtml(rich = false): string {
     this.syncCodeBlocks();
-    const parts: string[] = [];
+    const elapsed = formatElapsed(Date.now() - this.startedAt);
 
+    if (this.progressMode === "minimal") {
+      return "⏳ Работаю…";
+    }
+
+    if (this.progressMode === "compact") {
+      const parts = [
+        `⏳ <b>Работаю…</b> · ${elapsed}${this.toolCallCount > 0 ? ` · 🛠 ${this.toolCallCount}` : ""}`,
+      ];
+      if (this.activeToolName && this.activeToolIntent) {
+        parts.push(`⚙️ <code>${escapeHtml(this.activeToolIntent)}</code>`);
+      }
+      const cleanText = stripThinkTags(this.accumulatedText);
+      const bodySource = stripFencedBlocks(cleanText).trim();
+      const bodyHtml = rich ? mdToRichHtml(bodySource) : mdToTelegramHtml(bodySource);
+      if (bodyHtml) parts.push("", bodyHtml);
+      return parts.join("\n");
+    }
+
+    const parts: string[] = [];
     const olderCount = Math.max(0, this.blocks.length - RECENT_BLOCK_WINDOW);
     const older = this.blocks.slice(0, olderCount);
     const recent = this.blocks.slice(olderCount);
@@ -645,12 +766,13 @@ export class TelegramStreamConsumer {
     const latest = recent[recent.length - 1];
 
     if (older.length > 0) {
-      parts.push(this.formatBlockStrip(older));
+      const strip = this.formatBlockStrip(older);
+      parts.push(rich ? `<p>${strip}</p>` : strip);
     }
 
     if (previous.length > 0) {
       const rendered = previous
-        .map((block) => this.renderBlock(block, false))
+        .map((block) => this.renderBlock(block, false, rich))
         .filter(Boolean)
         .join("\n");
       const summary = `${previous.map((block) => block.emoji).join("")} Предыдущие блоки (${previous.length})`;
@@ -662,12 +784,13 @@ export class TelegramStreamConsumer {
     }
 
     if (latest) {
-      const rendered = this.renderBlock(latest, true);
+      const rendered = this.renderBlock(latest, true, rich);
       if (rendered) parts.push(rendered);
     }
 
     if (this.activeToolName && this.activeToolIntent) {
-      parts.push(`⚙️ <b>Running:</b> <code>${escapeHtml(this.activeToolIntent)}</code>`);
+      const running = `⚙️ <b>Работаю:</b> <code>${escapeHtml(this.activeToolIntent)}</code> · ${elapsed}`;
+      parts.push(rich ? `<p>${running}</p>` : running);
     }
 
     // Answer text without fenced code blocks (code lives in the block view above).
@@ -679,7 +802,7 @@ export class TelegramStreamConsumer {
       parts.push("");
       parts.push(bodyHtml);
     } else if (parts.length === 0) {
-      parts.push("⚡ <i>Thinking...</i>");
+      parts.push(rich ? "<p>⚡ <i>Thinking...</i></p>" : "⚡ <i>Thinking...</i>");
     }
 
     const advisorHtml = this.renderAdvisorNotesHtml(rich);
@@ -841,9 +964,11 @@ export class TelegramStreamConsumer {
     blockStrip: string,
     footerHtml: string,
     advisorStandard: string,
+    statusHtml: string,
   ): Promise<void> {
-    const annotations = [advisorStandard, footerHtml].filter(Boolean).join("\n\n");
-    const bodyHtml = mdToTelegramHtml(cleanFinal) || "<i>(Done)</i>";
+    const annotations = [advisorStandard, statusHtml, footerHtml].filter(Boolean).join("\n\n");
+    const failed = this.footerMeta?.status !== undefined && this.footerMeta.status !== "done";
+    const bodyHtml = mdToTelegramHtml(cleanFinal) || (failed ? "" : "<i>(Done)</i>");
     const singleHtml = [blockStrip, bodyHtml, annotations].filter(Boolean).join("\n\n");
 
     if (singleHtml.length <= STANDARD_SINGLE_MESSAGE_LIMIT) {
@@ -907,9 +1032,11 @@ export class TelegramStreamConsumer {
   private async deliverPlainFallback(cleanFinal: string, blockStrip: string): Promise<void> {
     const footerPlain = this.renderFooterPlain();
     const advisorPlain = this.renderAdvisorNotesPlain();
-    const plainSource = stripCustomEmoji(cleanFinal || "(No output)");
+    const statusPlain = this.renderStatusPlain();
+    const failed = this.footerMeta?.status !== undefined && this.footerMeta.status !== "done";
+    const plainSource = stripCustomEmoji(cleanFinal || (failed ? "" : "(No output)"));
     const characters = Array.from(
-      [blockStrip, plainSource, advisorPlain, footerPlain].filter(Boolean).join("\n\n"),
+      [blockStrip, plainSource, advisorPlain, statusPlain, footerPlain].filter(Boolean).join("\n\n"),
     );
     const plainChunks: string[] = [];
     for (let i = 0; i < characters.length; i += 3800) {
@@ -940,16 +1067,30 @@ export class TelegramStreamConsumer {
     this.isFinalized = true;
 
     this.stopTypingLoop();
+    this.stopHeartbeatLoop();
     if (this.editTimer) {
       clearTimeout(this.editTimer);
       this.editTimer = null;
     }
 
-    const rawText = this.accumulatedText;
+    const parsed = this.parseArtifacts
+      ? extractArtifactDirectives(this.accumulatedText)
+      : { cleanText: this.accumulatedText, artifacts: [] as ArtifactRequest[] };
+    this.artifactRequests = parsed.artifacts;
+    const rawText = parsed.cleanText;
+
+    if (this.statusReactions && this.replyToMessageId) {
+      const status = this.footerMeta?.status ?? "done";
+      void this.client
+        .setMessageReaction(this.chatId, this.replyToMessageId, [
+          { type: "emoji", emoji: STATUS_REACTION_BY_TYPE[status] },
+        ])
+        .catch(() => false);
+    }
 
     // 1. Extract and dispatch reactions (strictly 1 in 10 messages, and only ❤, 👍, 🔥, 👎)
     TelegramStreamConsumer.globalMessageCounter++;
-    if (this.enableReactions && this.replyToMessageId) {
+    if (this.enableReactions && this.replyToMessageId && !this.statusReactions) {
       const reactions = extractReactions(rawText);
       if (reactions.length > 0 && TelegramStreamConsumer.globalMessageCounter % 10 === 0) {
         const reactionObjs: TelegramReactionType[] = reactions.slice(0, 1).map((emoji) => ({
@@ -978,17 +1119,20 @@ export class TelegramStreamConsumer {
     // 3. Prepare final text without control tags
     const cleanRaw = stripDeliveryTags(rawText);
     const cleanFinal = stripThinkTags(cleanRaw);
-    const blockStrip = this.formatBlockStrip();
+    const blockStrip = this.progressMode === "minimal" ? "" : this.formatBlockStrip();
 
     const footerRich = this.renderFooterHtml(true);
     const footerHtml = this.renderFooterHtml(false);
+    const statusRich = this.renderStatusHtml(true);
+    const statusHtml = this.renderStatusHtml(false);
 
     // 3a. Private chats with drafts: one rich message (rich limit: 32768 chars / 500 blocks).
     if (this.draftMode && this.useRichMessages) {
+      const failed = this.footerMeta?.status !== undefined && this.footerMeta.status !== "done";
       const bodyRich = mdToRichHtml(
-        [blockStrip, cleanFinal].filter(Boolean).join("\n\n") || "(Готово)",
+        [blockStrip, cleanFinal].filter(Boolean).join("\n\n") || (failed ? "" : "(Готово)"),
       );
-      const richHtml = [bodyRich, this.renderAdvisorNotesHtml(true), footerRich]
+      const richHtml = [bodyRich, this.renderAdvisorNotesHtml(true), statusRich, footerRich]
         .filter(Boolean)
         .join("\n\n");
       if (richHtml && richHtml.length <= RICH_SINGLE_MESSAGE_CHAR_LIMIT) {
@@ -1016,6 +1160,7 @@ export class TelegramStreamConsumer {
         blockStrip,
         footerHtml,
         this.renderAdvisorNotesHtml(false),
+        statusHtml,
       );
     } catch {
       // Fallback: send as unformatted plain text if HTML was somehow rejected
@@ -1026,6 +1171,7 @@ export class TelegramStreamConsumer {
   abort(): void {
     this.isFinalized = true;
     this.stopTypingLoop();
+    this.stopHeartbeatLoop();
     if (this.editTimer) {
       clearTimeout(this.editTimer);
       this.editTimer = null;

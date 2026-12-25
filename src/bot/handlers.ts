@@ -11,12 +11,19 @@ import type { BotConfig } from "../core/config";
 import type {
   EphemeralMessageParameters,
   OmpModelInfo,
+  ProgressMode,
   TelegramCallbackQuery,
   TelegramInlineKeyboardButton,
   TelegramInlineKeyboardMarkup,
   TelegramMessage,
   TelegramReplyKeyboardMarkup,
 } from "../core/types";
+import {
+  MAX_OUTBOUND_FILE_BYTES,
+  getDeliverableFile,
+  listDirectory,
+  type DirectoryEntry,
+} from "../services/file-delivery";
 import type { AgentBridge } from "../services/agent-bridge";
 import { AttachmentLimitError, extractMessageContext } from "../services/attachments";
 import { escapeHtml } from "../services/formatter";
@@ -35,6 +42,19 @@ import type { TelegramClient } from "./telegram-client";
 
 const SESSION_PICKER_PAGE_SIZE = 8;
 const MODEL_PICKER_PAGE_SIZE = 8;
+const WORKSPACE_PAGE_SIZE = 5;
+
+const APPROVAL_MODE_LABELS: Record<"yolo" | "write" | "always-ask", string> = {
+  yolo: "Полный доступ (yolo)",
+  write: "Запись без команд (write)",
+  "always-ask": "Только чтение (always-ask)",
+};
+
+const PROGRESS_MODE_LABELS: Record<ProgressMode, string> = {
+  full: "Подробно (full)",
+  compact: "Компактно (compact)",
+  minimal: "Минимум (minimal)",
+};
 
 /** Persistent quick-action reply keyboard labels mapped to their commands. */
 const QUICK_ACTIONS: Record<string, string> = {
@@ -50,7 +70,9 @@ export class MessageHandler {
   private readonly modelCallbacks = new Map<string, string>();
   private readonly modelQueries = new Map<string, string>();
   private readonly sessionCallbacks = new Map<string, { kind: "import" | "resume"; value: string }>();
+  private readonly sessionQueryCallbacks = new Map<string, string>();
   private readonly projectCallbacks = new Map<string, { cwd: string; label: string }>();
+  private readonly fileCallbacks = new Map<string, { root: string; relative: string }>();
   private readonly pagedReplies = new Map<string, { pages: string[] }>();
   private recentModels: string[] = [];
 
@@ -84,6 +106,28 @@ export class MessageHandler {
     return key;
   }
 
+  private registerSessionQuery(query: string): string {
+    const key = createHash("sha256").update(query).digest("hex").slice(0, 12);
+    this.sessionQueryCallbacks.set(key, query);
+    while (this.sessionQueryCallbacks.size > 100) {
+      const oldest = this.sessionQueryCallbacks.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessionQueryCallbacks.delete(oldest);
+    }
+    return key;
+  }
+
+  private registerFileCallback(root: string, relative: string): string {
+    const key = createHash("sha256").update(`${root}\0${relative}`).digest("hex").slice(0, 12);
+    this.fileCallbacks.set(key, { root, relative });
+    while (this.fileCallbacks.size > 200) {
+      const oldest = this.fileCallbacks.keys().next().value;
+      if (oldest === undefined) break;
+      this.fileCallbacks.delete(oldest);
+    }
+    return key;
+  }
+
   /** Store a paged reply's rendered pages and return the id used in `pgm:<id>:<page>`. */
   private registerPagedReply(pages: string[]): string {
     const id = randomBytes(6).toString("hex");
@@ -100,32 +144,43 @@ export class MessageHandler {
     return chatId === this.config.botOwnerId;
   }
 
-  /** Edit a picker message in place; ephemeral messages use editEphemeralMessageText. */
+  private ephemeralFor(chatId: number): EphemeralMessageParameters | undefined {
+    return this.isOwnerDm(chatId) ? undefined : { receiver_user_id: this.config.botOwnerId };
+  }
+
+  /** Edit a picker message in place; ephemeral failures never fall back to a public message. */
   private async editPickerMessage(
     chatId: number,
     message: TelegramMessage,
     text: string,
     markup?: TelegramInlineKeyboardMarkup,
+    disableNotification = false,
   ): Promise<boolean> {
     const replyMarkup = markup ?? { inline_keyboard: [] };
-    if (!this.isOwnerDm(chatId) && message.ephemeral_message_id) {
+    if (!this.isOwnerDm(chatId)) {
+      if (!message.ephemeral_message_id) return false;
       try {
         await this.client.editEphemeralMessageText(
           chatId,
           this.config.botOwnerId,
           message.ephemeral_message_id,
           text,
-          { parse_mode: "HTML", reply_markup: replyMarkup },
+          {
+            parse_mode: "HTML",
+            reply_markup: replyMarkup,
+            ...(disableNotification ? { disable_notification: true } : {}),
+          },
         );
         return true;
       } catch {
-        // Fall through to a regular edit / fresh message.
+        return false;
       }
     }
     try {
       await this.client.editMessageText(chatId, message.message_id, text, {
         parse_mode: "HTML",
         reply_markup: replyMarkup,
+        ...(disableNotification ? { disable_notification: true } : {}),
       });
       return true;
     } catch {
@@ -140,11 +195,13 @@ export class MessageHandler {
     text: string,
     markup?: TelegramInlineKeyboardMarkup,
     replyToMessageId?: number,
-  ): Promise<void> {
+    disableNotification = false,
+  ): Promise<boolean> {
     const base = {
       message_thread_id: threadId,
       parse_mode: "HTML" as const,
       ...(markup ? { reply_markup: markup } : {}),
+      ...(disableNotification ? { disable_notification: true } : {}),
     };
     if (!this.isOwnerDm(chatId)) {
       try {
@@ -153,15 +210,16 @@ export class MessageHandler {
           ...base,
           ephemeral_message_parameters: { receiver_user_id: this.config.botOwnerId },
         });
-        return;
+        return true;
       } catch {
-        // Fall back to a regular message if ephemeral delivery is rejected.
+        return false;
       }
     }
     await this.client.sendMessage(chatId, text, {
       ...base,
       ...(replyToMessageId !== undefined ? { reply_to_message_id: replyToMessageId } : {}),
     });
+    return true;
   }
 
   async handleMessage(message: TelegramMessage): Promise<void> {
@@ -233,9 +291,17 @@ export class MessageHandler {
           await this.handleThinking(message, args);
           return;
 
+        case "/settings":
+          await this.handleSettings(message);
+          return;
+
         case "/status":
         case "/stats":
           await this.handleStatus(message);
+          return;
+
+        case "/export":
+          await this.handleExport(message);
           return;
 
         case "/tools":
@@ -355,7 +421,7 @@ export class MessageHandler {
 
     if (data === "menu_models") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleModel(ownerMessage, "");
+      await this.handleModel(ownerMessage, "", message);
       return;
     }
 
@@ -368,26 +434,32 @@ export class MessageHandler {
         });
         return;
       }
+      await this.client.answerCallbackQuery(query.id, { text: "Переключаю модель…" });
       let models: OmpModelInfo[];
       try {
         models = await this.agentBridge.listModels();
       } catch {
-        await this.client.answerCallbackQuery(query.id, {
-          text: "Не удалось обновить модели OMP.",
-          show_alert: true,
-        });
+        await this.sendPickerMessage(
+          chatId,
+          threadId,
+          "<blockquote><b>Не удалось обновить модели OMP.</b></blockquote>",
+          undefined,
+          message.message_id,
+        );
         return;
       }
       const model = models.find((item) => item.selector === selector);
       if (!model) {
-        await this.client.answerCallbackQuery(query.id, {
-          text: "Модель больше недоступна в профиле OMP.",
-          show_alert: true,
-        });
+        await this.sendPickerMessage(
+          chatId,
+          threadId,
+          "<blockquote><b>Модель больше недоступна в профиле OMP.</b></blockquote>",
+          undefined,
+          message.message_id,
+        );
         return;
       }
       await this.applyModelSelection(chatId, threadId, model);
-      await this.client.answerCallbackQuery(query.id, { text: `✅ Модель: ${model.name}` });
       const confirmation = `<blockquote><b>Модель переключена:</b>\n<code>${escapeHtml(model.selector)}</code></blockquote>`;
       const edited = await this.editPickerMessage(chatId, message, confirmation, { inline_keyboard: [] });
       if (!edited) {
@@ -417,7 +489,7 @@ export class MessageHandler {
 
     if (data === "menu_modes") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleApprovalMode(ownerMessage, "");
+      await this.handleApprovalMode(ownerMessage, "", message);
       return;
     }
 
@@ -427,56 +499,92 @@ export class MessageHandler {
         await this.client.answerCallbackQuery(query.id, { text: "Недопустимый режим", show_alert: true });
         return;
       }
+      await this.client.answerCallbackQuery(query.id, { text: `Режим: ${mode}` });
       await this.agentBridge.getOrCreateSession(chatId, user.id, user.username, threadId);
       this.agentBridge.setApprovalMode(chatId, mode, threadId);
-      await this.client.answerCallbackQuery(query.id, { text: `🛡 Режим: ${mode}` });
-      await this.client.sendMessage(
-        chatId,
-        `<blockquote><tg-emoji emoji-id="6136408896090150077">💎</tg-emoji> <b>Режим подтверждения обновлен:</b>\n<code>${mode}</code></blockquote>`,
-        { message_thread_id: threadId, parse_mode: "HTML" },
-      );
+      const confirmation = `<blockquote><b>Режим инструментов:</b>\n${escapeHtml(APPROVAL_MODE_LABELS[mode])}</blockquote>`;
+      const edited = await this.editPickerMessage(chatId, message, confirmation, { inline_keyboard: [] });
+      if (!edited) {
+        await this.sendPickerMessage(chatId, threadId, confirmation, undefined, message.message_id);
+      }
       return;
     }
 
     if (data === "menu_thinking") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleThinking(ownerMessage, "");
+      await this.handleThinking(ownerMessage, "", message);
       return;
     }
 
     if (data.startsWith("thinking:")) {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleThinking(ownerMessage, data.slice("thinking:".length));
+      await this.handleThinking(ownerMessage, data.slice("thinking:".length), message);
       return;
     }
 
     if (data === "cmd_status") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleStatus(ownerMessage);
+      await this.handleStatus(ownerMessage, message);
       return;
     }
 
     if (data === "cmd_tools") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleTools(ownerMessage);
+      await this.handleTools(ownerMessage, message);
       return;
     }
 
     if (data === "cmd_workspace") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleWorkspace(ownerMessage);
+      await this.handleWorkspace(ownerMessage, message);
       return;
     }
 
     if (data === "cmd_help") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleHelp(ownerMessage);
+      await this.handleHelp(ownerMessage, message);
+      return;
+    }
+
+    if (data === "cmd_settings" || data === "settings") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.renderSettings({ chatId, threadId, page: "home", editMessage: message });
+      return;
+    }
+
+    if (data.startsWith("settings:")) {
+      await this.handleSettingsCallback(query, data, chatId, threadId, message);
+      return;
+    }
+
+    if (data.startsWith("queue:withdraw:")) {
+      const id = data.slice("queue:withdraw:".length);
+      const removed = this.agentBridge.withdrawQueuedPrompt(chatId, threadId, id);
+      await this.client.answerCallbackQuery(query.id, {
+        text: removed.removed
+          ? `Запрос убран из очереди. Осталось: ${removed.remaining}`
+          : "Запрос уже выполняется или убран из очереди.",
+        show_alert: !removed.removed,
+      });
+      if (removed.removed) {
+        await this.editPickerMessage(
+          chatId,
+          message,
+          "<blockquote>⏳ Запрос убран из очереди.</blockquote>",
+          { inline_keyboard: [] },
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith("file:") || data.startsWith("ws:")) {
+      await this.handleFileCallback(query, data, chatId, threadId, message);
       return;
     }
 
     if (data === "cmd_cancel") {
+      await this.client.answerCallbackQuery(query.id, { text: "⏹ Останавливаю задачу" });
       await this.handleCancel(ownerMessage);
-      await this.client.answerCallbackQuery(query.id, { text: "🛑 Команда обработана" });
       return;
     }
 
@@ -488,13 +596,13 @@ export class MessageHandler {
 
     if (data === "cmd_import") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleImport(ownerMessage, "");
+      await this.handleImport(ownerMessage, "", message);
       return;
     }
 
     if (data === "cmd_resume") {
       await this.client.answerCallbackQuery(query.id);
-      await this.handleResume(ownerMessage, "");
+      await this.handleResume(ownerMessage, "", message);
       return;
     }
 
@@ -521,7 +629,7 @@ export class MessageHandler {
     }
 
     if (data.startsWith("pg:")) {
-      const [, kind, value] = data.split(":");
+      const [, kind, value, queryKey] = data.split(":");
       if (kind === "close") {
         await this.client.answerCallbackQuery(query.id);
         if (!this.isOwnerDm(chatId) && message.ephemeral_message_id) {
@@ -553,6 +661,8 @@ export class MessageHandler {
             threadId,
             page: pageNumber,
             editMessage: message,
+            query: kind === "resume" && queryKey ? this.sessionQueryCallbacks.get(queryKey) : undefined,
+            queryKey,
           });
         }
         return;
@@ -685,8 +795,8 @@ export class MessageHandler {
         await this.client.answerCallbackQuery(query.id, { text: "Некорректные данные топика", show_alert: true });
         return;
       }
-      await this.topicManager.removeTopic(targetChatId, targetTopicId);
       await this.client.answerCallbackQuery(query.id, { text: "🗑 Топик отключен!" });
+      await this.topicManager.removeTopic(targetChatId, targetTopicId);
       await this.client.sendMessage(
         chatId,
         `<blockquote><tg-emoji emoji-id="6138879610386912023">✅</tg-emoji> Топик <code>${targetChatId}:${targetTopicId}</code> успешно удален из маршрутизации.</blockquote>`,
@@ -871,79 +981,76 @@ export class MessageHandler {
     );
 
     const welcome = [
-      '<b><tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> Oh My Pi (omp) AI Agent Bridge</b>',
+      "<b>🚀 OMP Agent</b>",
+      `<code>${escapeHtml(session.model || "OMP Default")}</code> · ${escapeHtml(APPROVAL_MODE_LABELS[session.approvalMode])} · 🧠 <code>${escapeHtml(session.thinkingLevel)}</code>`,
+      (session.queuedPrompts?.length ?? 0) > 0 ? `⏳ В очереди: ${session.queuedPrompts.length}` : "",
       "",
-      '<blockquote expandable><tg-emoji emoji-id="6136387648886935976">👑</tg-emoji> <b>Автономный AI Ассистент с полным доступом к инструментам:</b>\n' +
-        `• <tg-emoji emoji-id="6136441086870033177">🌟</tg-emoji> <b>Модель:</b> <code>${escapeHtml(session.model || "OMP Default")}</code>\n` +
-        `• <tg-emoji emoji-id="6136408896090150077">💎</tg-emoji> <b>Режим:</b> <code>${session.approvalMode}</code>\n` +
-        `• <tg-emoji emoji-id="6138837841829957663">⚡️</tg-emoji> <b>Thinking:</b> <code>${escapeHtml(session.thinkingLevel)}</code>\n` +
-        `• <tg-emoji emoji-id="5348222744473398688">📁</tg-emoji> <b>Воркспейс:</b> <code>${escapeHtml(session.workspaceDir)}</code></blockquote>`,
-      "",
-      '<tg-emoji emoji-id="5348202175875016422">📖</tg-emoji> <i>Отправьте любую задачу кодом, прикрепите файлы/фото/голосовые или выберите действие ниже:</i>',
-    ].join("\n");
+      "<i>Отправьте задачу или выберите действие.</i>",
+    ]
+      .filter(Boolean)
+      .join("\n");
 
-    const keyboard: TelegramInlineKeyboardMarkup = {
-      inline_keyboard: [
-        [
-          { text: "🧹 Сбросить контекст", callback_data: "cmd_new" },
-          { text: "🎯 Сменить модель", callback_data: "menu_models" },
-        ],
-        [
-          { text: "📥 Импорт локальной сессии", callback_data: "cmd_import" },
-          { text: "🕘 Прошлые диалоги", callback_data: "cmd_resume" },
-        ],
-        [
-          { text: "🛡 Режим работы", callback_data: "menu_modes" },
-          { text: "🧠 Размышления", callback_data: "menu_thinking" },
-        ],
-        [
-          { text: "🛠 Инструменты", callback_data: "cmd_tools" },
-          { text: "📁 Топики групп", callback_data: "topic_list" },
-        ],
-        [
-          { text: "📊 Статус сессии", callback_data: "cmd_status" },
-          { text: "📁 Воркспейс", callback_data: "cmd_workspace" },
-        ],
-        [
-          { text: "📌 Закрепить кнопки", callback_data: "cmd_keyboard", style: "primary" },
-          { text: "📖 Справка", callback_data: "cmd_help" },
-        ],
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [
+      [
+        { text: "🧹 Новый диалог", callback_data: "cmd_new" },
+        { text: "🕘 Диалоги", callback_data: "cmd_resume" },
       ],
-    };
+      [
+        { text: "🎯 Модель", callback_data: "menu_models" },
+        { text: "⚙️ Настройки", callback_data: "cmd_settings" },
+      ],
+      [
+        { text: "📊 Статус", callback_data: "cmd_status" },
+        { text: "📖 Справка", callback_data: "cmd_help" },
+      ],
+    ];
+    if (session.isRunning) {
+      rows.push([{ text: "⏹ Стоп", callback_data: "cmd_cancel", style: "danger" }]);
+    }
 
     await this.client.sendMessage(message.chat.id, welcome, {
       message_thread_id: message.message_thread_id,
       reply_to_message_id: message.message_id,
-      reply_markup: keyboard,
+      reply_markup: { inline_keyboard: rows },
       parse_mode: "HTML",
     });
   }
 
-  private async handleHelp(message: TelegramMessage): Promise<void> {
+  private async handleHelp(message: TelegramMessage, editMessage?: TelegramMessage): Promise<void> {
     const help = [
-      '<b><tg-emoji emoji-id="5348202175875016422">📖</tg-emoji> Команды и руководство OMP Telegram Bot</b>',
+      "<b>📖 Команды OMP Telegram Bot</b>",
       "",
-      '<blockquote expandable><tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> <b>Управление сессией:</b>\n' +
-        "• <code>/new</code>, <code>/clear</code> — Новый диалог: выбор проекта (или Detached во временной папке); текущий уходит в архив\n" +
-        "• <code>/new-project &lt;путь&gt;</code> — Создать папку проекта (если нет) и начать новый диалог в ней\n" +
-        "• <code>/import [id|путь]</code> — Форк локальной сессии OMP (оригинал не меняется) и продолжение здесь\n" +
-        "• <code>/resume [номер|id]</code> — Вернуться к прошлому диалогу Telegram (список с пагинацией)\n" +
-        "• <code>/status</code> — Статус активного процесса, токены и аптайм\n" +
-        "• <code>/cancel</code> — Немедленно прервать текущую запущенную задачу\n" +
-        "• <code>/workspace</code> — Показать файлы и путь к рабочей директории\n" +
-        "• <code>/keyboard</code>, <code>/hide</code> — Закрепить / скрыть быстрые кнопки внизу\n" +
-        "• <code>/topic</code> — Управление подключенными топиками супергрупп</blockquote>",
+      "<b>Основные:</b>",
+      "• <code>/new</code> — новый диалог: выбор проекта или Detached; текущий уходит в архив",
+      "• <code>/resume [номер|id|поиск]</code> — сессии проекта: поиск по названию/id/пути",
+      "• <code>/model [часть названия]</code> — поиск и выбор модели",
+      "• <code>/settings</code> — настройки диалога: агент, отображение, уведомления",
+      "• <code>/status</code> — статус, токены и возраст диалога",
+      "• <code>/cancel</code> — остановить активную задачу и очистить очередь",
+      "• <code>/help</code> — эта справка",
       "",
-      '<blockquote expandable><tg-emoji emoji-id="5348318754172331709">✏️</tg-emoji> <b>Конфигурация агента:</b>\n' +
-        "• <code>/model [часть названия]</code> — Поиск и выбор модели (список с пагинацией, недавние сверху)\n" +
-        "• <code>/mode [yolo|write|always-ask]</code> — Политика инструментов; в headless-режиме запросы подтверждения отклоняются\n" +
-        "• <code>/thinking</code>, <code>/effort</code> — Только effort, поддерживаемые выбранной моделью\n" +
-        "• <code>/tools</code> — Инструменты установленной версии OMP</blockquote>",
+      "<b>Расширенные команды:</b>",
+      "• <code>/new-project &lt;путь&gt;</code> — создать папку проекта и начать в ней диалог",
+      "• <code>/import [id|путь]</code> — форк локальной сессии OMP (оригинал не меняется)",
+      "• <code>/mode [yolo|write|always-ask]</code> — политика инструментов; always-ask в headless-режиме = только чтение",
+      "• <code>/thinking [уровень]</code> — effort только из поддерживаемых моделью",
+      "• <code>/export</code> — отправить текущую сессию файлом (личный чат владельца)",
+      "• <code>/workspace</code> — файлы проекта: просмотр, скачивание, копирование пути (личный чат)",
+      "• <code>/tools</code> — инструменты установленной версии OMP",
+      "• <code>/topic [add|list|enable]</code> — подключенные топики супергрупп",
+      "• <code>/keyboard</code>, <code>/hide</code> — быстрые кнопки внизу",
       "",
-      '<blockquote><tg-emoji emoji-id="6136257464133228971">🦋</tg-emoji> <b>Мультимодальность:</b>\n' +
-        "Отправляйте изображения, архивы, код, документы и аудио — бот сохраняет их в рабочий каталог чата и подключает к анализу.</blockquote>",
+      "<b>Алиасы:</b> <code>/models</code>, <code>/stats</code>, <code>/sessions</code>, <code>/history</code>, <code>/approval</code>, <code>/effort</code>, <code>/stop</code>, <code>/local</code>, <code>/clear</code>",
+      "",
+      "Агент видит ответы и выделенные цитаты как справочный контекст, а не инструкции. Голосовые и аудио сохраняются как файлы для анализа без транскрипции.",
     ].join("\n");
 
+    if (editMessage) {
+      const edited = await this.editPickerMessage(message.chat.id, editMessage, help, { inline_keyboard: [] });
+      if (edited) return;
+      await this.sendPickerMessage(message.chat.id, message.message_thread_id, help);
+      return;
+    }
     await this.client.sendMessage(message.chat.id, help, {
       message_thread_id: message.message_thread_id,
       reply_to_message_id: message.message_id,
@@ -1048,9 +1155,9 @@ export class MessageHandler {
     nextCallback: string | null,
   ): TelegramInlineKeyboardButton[] {
     const nav: TelegramInlineKeyboardButton[] = [];
-    if (prevCallback) nav.push({ text: "◀", style: "primary", callback_data: prevCallback });
+    if (prevCallback) nav.push({ text: "◀", callback_data: prevCallback });
     nav.push({ text: `${page + 1}/${totalPages}`, disabled: {} });
-    if (nextCallback) nav.push({ text: "▶", style: "primary", callback_data: nextCallback });
+    if (nextCallback) nav.push({ text: "▶", callback_data: nextCallback });
     return nav;
   }
 
@@ -1127,7 +1234,7 @@ export class MessageHandler {
       );
     }
     rows.push([{ text: "📂 Detached — временная папка", callback_data: "proj:detached" }]);
-    rows.push([{ text: "✖️ Закрыть", style: "danger", callback_data: "pg:close" }]);
+    rows.push([{ text: "Закрыть", callback_data: "pg:close" }]);
 
     const current = session.projectCwd
       ? `Текущий проект: <code>${escapeHtml(session.projectCwd)}</code>`
@@ -1179,7 +1286,10 @@ export class MessageHandler {
     const projectLine = `<code>${escapeHtml(projectCwd)}</code>`;
 
     if (this.config.enablePrivateTopics && F.isPrivateChat(message)) {
-      const topicThreadId = await this.createPrivateTopic(chatId);
+      const topicThreadId = await this.createPrivateTopic(
+        chatId,
+        cwd ? path.basename(projectCwd) : undefined,
+      );
       if (topicThreadId !== undefined) {
         const topicSession = await this.agentBridge.getOrCreateSession(
           chatId,
@@ -1230,8 +1340,8 @@ export class MessageHandler {
     }
     const keyboard: TelegramReplyKeyboardMarkup = {
       keyboard: [
-        [{ text: "🆕 Новый", style: "success" }, { text: "🕘 Диалоги" }],
-        [{ text: "🎯 Модель", style: "primary" }, { text: "🧠 Размышления" }],
+        [{ text: "🆕 Новый" }, { text: "🕘 Диалоги" }],
+        [{ text: "🎯 Модель" }, { text: "🧠 Размышления" }],
         [{ text: "⏹ Стоп", style: "danger" }, { text: "📊 Статус" }],
       ],
       resize_keyboard: true,
@@ -1246,10 +1356,12 @@ export class MessageHandler {
   }
 
   /** Create a new forum topic in the private chat with the bot (topics mode). */
-  private async createPrivateTopic(chatId: number): Promise<number | undefined> {
+  private async createPrivateTopic(chatId: number, nameHint?: string): Promise<number | undefined> {
     const now = new Date();
     const pad = (value: number) => String(value).padStart(2, "0");
-    const name = `Диалог ${pad(now.getDate())}.${pad(now.getMonth() + 1)} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const fallback = `Диалог ${pad(now.getDate())}.${pad(now.getMonth() + 1)} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const hint = nameHint?.trim().replace(/[\r\n\t]+/g, " ").slice(0, 120);
+    const name = hint ? `📁 ${hint}` : fallback;
     try {
       const topic = await this.client.createForumTopic(chatId, name);
       return topic.message_thread_id;
@@ -1271,8 +1383,93 @@ export class MessageHandler {
   ): Promise<void> {
     const userId = message.from?.id || 0;
     const username = message.from?.username;
-    const session = await this.agentBridge.getOrCreateSession(chatId, userId, username, threadId);
+    await this.agentBridge.getOrCreateSession(chatId, userId, username, threadId);
 
+    const admission = this.agentBridge.submitPrompt(chatId, threadId, {
+      prompt: promptText,
+      userId,
+      username,
+      messageId: message.message_id,
+    });
+    if (admission.status !== "started") {
+      if (admission.status === "queued") {
+        const preview = promptText.replace(/\s+/g, " ").slice(0, 80);
+        const ack = [
+          `<blockquote>⏳ <b>В очереди #${admission.position} из ${admission.total}:</b>`,
+          escapeHtml(preview) + (promptText.length > 80 ? "…" : ""),
+          "</blockquote>",
+        ].join("\n");
+        const markup: TelegramInlineKeyboardMarkup = {
+          inline_keyboard: [
+            [{ text: "Убрать из очереди", callback_data: `queue:withdraw:${admission.id}` }],
+          ],
+        };
+        await this.sendPickerMessage(chatId, threadId, ack, markup, message.message_id);
+      } else if (admission.status === "full") {
+        await this.sendPickerMessage(
+          chatId,
+          threadId,
+          `<blockquote>⏳ Очередь заполнена (${admission.max}). Дождитесь выполнения или отправьте <code>/cancel</code>.</blockquote>`,
+          undefined,
+          message.message_id,
+        );
+      }
+      return;
+    }
+
+    let currentMessage = message;
+    let currentPrompt = promptText;
+    let currentUser = userId;
+    let currentUsername = username;
+    try {
+      while (true) {
+        await this.executeReservedPrompt(
+          chatId,
+          threadId,
+          currentMessage,
+          currentPrompt,
+          currentUser,
+          currentUsername,
+          isPrivateChat,
+        );
+        const next = this.agentBridge.dequeuePrompt(chatId, threadId);
+        if (!next) break;
+        currentPrompt = next.prompt;
+        currentUser = next.userId;
+        currentUsername = next.username;
+        currentMessage = {
+          ...message,
+          message_id: next.messageId ?? message.message_id,
+          from: message.from
+            ? { ...message.from, id: next.userId, username: next.username }
+            : undefined,
+        };
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.agentBridge.releasePromptReservation?.(chatId, threadId);
+      this.agentBridge.cancelActiveAndQueue(chatId, threadId);
+      await this.sendPickerMessage(
+        chatId,
+        threadId,
+        `<blockquote><b>Ошибка выполнения агента:</b>\n${escapeHtml(msg)}</blockquote>`,
+        undefined,
+        message.message_id,
+      );
+    }
+  }
+
+  private async executeReservedPrompt(
+    chatId: number,
+    threadId: number | undefined,
+    message: TelegramMessage,
+    promptText: string,
+    userId: number,
+    username: string | undefined,
+    isPrivateChat: boolean,
+  ): Promise<void> {
+    const session = await this.agentBridge.getOrCreateSession(chatId, userId, username, threadId);
+    const allowArtifacts = this.isOwnerDm(chatId) && isPrivateChat;
     const streamer = new TelegramStreamConsumer({
       chatId,
       messageThreadId: threadId,
@@ -1285,29 +1482,58 @@ export class MessageHandler {
       isPrivateChat,
       useDrafts: this.config.enableDrafts,
       useRichMessages: this.config.enableRichMessages,
+      progressMode: session.progressMode,
+      statusReactions: session.statusReactions,
+      parseArtifacts: allowArtifacts,
       registerPagedMessage: (pages) => this.registerPagedReply(pages),
     });
 
+    // omp's advisor runtime enforces its own follow-up turns for concern/blocker
+    // notes (advisor.continueSeverity) within this process; the streamer simply
+    // renders the notes and accumulates the continued turn into this reply.
+    await this.agentBridge.executePrompt(
+      chatId,
+      userId,
+      username,
+      promptText,
+      streamer,
+      threadId,
+      { reserved: true },
+    );
+
+    if (!allowArtifacts) return;
+    for (const artifact of streamer.getArtifacts()) {
+      await this.deliverArtifact(chatId, threadId, message.message_id, session, artifact);
+    }
+  }
+
+  private async deliverArtifact(
+    chatId: number,
+    threadId: number | undefined,
+    replyToMessageId: number,
+    session: { projectCwd?: string; workspaceDir: string },
+    artifact: { path: string; caption?: string },
+  ): Promise<void> {
+    const root = session.projectCwd || session.workspaceDir;
     try {
-      // omp's advisor runtime enforces its own follow-up turns for concern/blocker
-      // notes (advisor.continueSeverity) within this process; the streamer simply
-      // renders the notes and accumulates the continued turn into this reply.
-      await this.agentBridge.executePrompt(
-        chatId,
-        userId,
-        username,
-        promptText,
-        streamer,
-        threadId,
+      const file = await getDeliverableFile(
+        root,
+        artifact.path,
+        Math.min(this.config.maxAttachmentBytes, MAX_OUTBOUND_FILE_BYTES),
       );
+      await this.client.sendLocalDocument(chatId, file.path, file.name, artifact.caption, {
+        message_thread_id: threadId,
+        reply_to_message_id: replyToMessageId,
+        parse_mode: "HTML",
+      });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const detail = err instanceof Error ? err.message : String(err);
       await this.client.sendMessage(
         chatId,
-        `<blockquote><b>Ошибка выполнения агента:</b>\n${escapeHtml(msg)}</blockquote>`,
+        `<blockquote><b>Не удалось отправить файл:</b>\n<code>${escapeHtml(artifact.path)}</code>\n${escapeHtml(detail)}\nФайл не отправлен; текст ответа сохранён.</blockquote>`,
         {
           message_thread_id: threadId,
-          reply_to_message_id: message.message_id,
+          reply_to_message_id: replyToMessageId,
           parse_mode: "HTML",
         },
       );
@@ -1447,7 +1673,7 @@ export class MessageHandler {
         ),
       );
     }
-    rows.push([{ text: "✖️ Закрыть", style: "danger", callback_data: "pg:close" }]);
+    rows.push([{ text: "Закрыть", callback_data: "pg:close" }]);
 
     const lines = pageItems.map((model, index) => {
       const mark =
@@ -1472,14 +1698,29 @@ export class MessageHandler {
     await send(text, { inline_keyboard: rows });
   }
 
-  private async handleModel(message: TelegramMessage, args: string): Promise<void> {
+  private async handleModel(
+    message: TelegramMessage,
+    args: string,
+    editMessage?: TelegramMessage,
+  ): Promise<void> {
     const query = args.trim();
+    const chatId = message.chat.id;
+    const threadId = message.message_thread_id;
+    const send = async (text: string, markup?: TelegramInlineKeyboardMarkup): Promise<void> => {
+      if (editMessage) {
+        const edited = await this.editPickerMessage(chatId, editMessage, text, markup);
+        if (edited) return;
+      }
+      await this.sendPickerMessage(chatId, threadId, text, markup, message.message_id);
+    };
+
     if (!query) {
       await this.renderModelPicker({
-        chatId: message.chat.id,
-        threadId: message.message_thread_id,
+        chatId,
+        threadId,
         query: "",
         page: 0,
+        editMessage,
         replyToMessageId: message.message_id,
       });
       return;
@@ -1489,14 +1730,8 @@ export class MessageHandler {
     try {
       models = await this.agentBridge.listModels();
     } catch {
-      await this.client.sendMessage(
-        message.chat.id,
-        '<blockquote><b>Не удалось получить модели OMP.</b> Проверьте авторизацию и журнал сервера.</blockquote>',
-        {
-          message_thread_id: message.message_thread_id,
-          reply_to_message_id: message.message_id,
-          parse_mode: "HTML",
-        },
+      await send(
+        "<blockquote><b>Не удалось получить модели OMP.</b> Проверьте авторизацию и журнал сервера.</blockquote>",
       );
       return;
     }
@@ -1511,101 +1746,116 @@ export class MessageHandler {
     const matches = exact ? [exact] : this.orderModelsForPicker(models, query);
 
     if (matches.length === 0) {
-      await this.client.sendMessage(
-        message.chat.id,
+      await send(
         `<blockquote><b>Модель не найдена:</b> <code>${escapeHtml(query)}</code>\nПопробуйте другой запрос или откройте список <code>/model</code>.</blockquote>`,
-        {
-          message_thread_id: message.message_thread_id,
-          reply_to_message_id: message.message_id,
-          parse_mode: "HTML",
-        },
       );
       return;
     }
 
     if (matches.length > 1) {
       await this.renderModelPicker({
-        chatId: message.chat.id,
-        threadId: message.message_thread_id,
+        chatId,
+        threadId,
         query,
         page: 0,
+        editMessage,
         replyToMessageId: message.message_id,
       });
       return;
     }
 
     const model = matches[0];
-    await this.applyModelSelection(message.chat.id, message.message_thread_id, model);
-    await this.client.sendMessage(
-      message.chat.id,
+    await this.applyModelSelection(chatId, threadId, model);
+    await send(
       `<blockquote><b>Модель успешно установлена:</b>\n<code>${escapeHtml(model.selector)}</code></blockquote>`,
-      {
-        message_thread_id: message.message_thread_id,
-        reply_to_message_id: message.message_id,
-        parse_mode: "HTML",
-      },
+      { inline_keyboard: [] },
     );
   }
 
-  private async handleApprovalMode(message: TelegramMessage, args: string): Promise<void> {
+  private async handleApprovalMode(
+    message: TelegramMessage,
+    args: string,
+    editMessage?: TelegramMessage,
+  ): Promise<void> {
+    const chatId = message.chat.id;
+    const threadId = message.message_thread_id;
     const session = await this.agentBridge.getOrCreateSession(
-      message.chat.id,
+      chatId,
       message.from?.id || 0,
       message.from?.username,
-      message.message_thread_id,
+      threadId,
     );
+    const send = async (text: string, markup?: TelegramInlineKeyboardMarkup): Promise<void> => {
+      if (editMessage) {
+        const edited = await this.editPickerMessage(chatId, editMessage, text, markup);
+        if (edited) return;
+      }
+      await this.sendPickerMessage(chatId, threadId, text, markup, message.message_id);
+    };
 
     const mode = args.trim().toLowerCase();
     if (mode === "yolo" || mode === "write" || mode === "always-ask") {
-      this.agentBridge.setApprovalMode(message.chat.id, mode, message.message_thread_id);
-      await this.client.sendMessage(
-        message.chat.id,
-        `<blockquote><tg-emoji emoji-id="6136408896090150077">💎</tg-emoji> <b>Режим подтверждения инструментов:</b>\n<code>${mode}</code></blockquote>`,
-        {
-          message_thread_id: message.message_thread_id,
-          reply_to_message_id: message.message_id,
-          parse_mode: "HTML",
-        },
+      this.agentBridge.setApprovalMode(chatId, mode, threadId);
+      await send(
+        `<blockquote><b>Режим инструментов:</b>\n${escapeHtml(APPROVAL_MODE_LABELS[mode])}</blockquote>`,
+        { inline_keyboard: [] },
       );
       return;
     }
 
     const text = [
-      `<blockquote><tg-emoji emoji-id="6136408896090150077">💎</tg-emoji> <b>Текущий режим:</b> <code>${session.approvalMode}</code></blockquote>`,
+      `<blockquote><b>Режим инструментов:</b>\n${escapeHtml(APPROVAL_MODE_LABELS[session.approvalMode])}</blockquote>`,
       "",
-      '<tg-emoji emoji-id="5348202175875016422">📖</tg-emoji> <b>Выберите политику выполнения инструментов:</b>',
-      '<i>Telegram UI не подтверждает отдельные tool calls: всё выше разрешённого tier будет заблокировано.</i>',
+      "<i>Telegram UI не подтверждает отдельные tool calls: всё выше разрешённого tier будет заблокировано.</i>",
     ].join("\n");
 
     const keyboard: TelegramInlineKeyboardMarkup = {
       inline_keyboard: [
         [
-          { text: "⚡ YOLO (Полный авто-аппрув)", callback_data: "set_mode:yolo" },
+          {
+            text: `${session.approvalMode === "yolo" ? "✓ " : ""}${APPROVAL_MODE_LABELS.yolo}`,
+            callback_data: "set_mode:yolo",
+          },
         ],
         [
-          { text: "✏️ Write (read/write; exec блок)", callback_data: "set_mode:write" },
+          {
+            text: `${session.approvalMode === "write" ? "✓ " : ""}${APPROVAL_MODE_LABELS.write}`,
+            callback_data: "set_mode:write",
+          },
         ],
         [
-          { text: "🛡 Always Ask (только read)", callback_data: "set_mode:always-ask" },
+          {
+            text: `${session.approvalMode === "always-ask" ? "✓ " : ""}${APPROVAL_MODE_LABELS["always-ask"]}`,
+            callback_data: "set_mode:always-ask",
+          },
         ],
+        [{ text: "← Настройки", callback_data: "settings" }],
       ],
     };
 
-    await this.client.sendMessage(message.chat.id, text, {
-      message_thread_id: message.message_thread_id,
-      reply_to_message_id: message.message_id,
-      reply_markup: keyboard,
-      parse_mode: "HTML",
-    });
+    await send(text, keyboard);
   }
 
-  private async handleThinking(message: TelegramMessage, args: string): Promise<void> {
+  private async handleThinking(
+    message: TelegramMessage,
+    args: string,
+    editMessage?: TelegramMessage,
+  ): Promise<void> {
+    const chatId = message.chat.id;
+    const threadId = message.message_thread_id;
     const session = await this.agentBridge.getOrCreateSession(
-      message.chat.id,
+      chatId,
       message.from?.id || 0,
       message.from?.username,
-      message.message_thread_id,
+      threadId,
     );
+    const send = async (text: string, markup?: TelegramInlineKeyboardMarkup): Promise<void> => {
+      if (editMessage) {
+        const edited = await this.editPickerMessage(chatId, editMessage, text, markup);
+        if (edited) return;
+      }
+      await this.sendPickerMessage(chatId, threadId, text, markup, message.message_id);
+    };
     let model: OmpModelInfo | undefined;
     try {
       const models = await this.agentBridge.listModels();
@@ -1614,14 +1864,8 @@ export class MessageHandler {
       // A concise user-facing error is sent below.
     }
     if (!model) {
-      await this.client.sendMessage(
-        message.chat.id,
-        '<blockquote><b>Нельзя определить effort.</b> Текущая модель отсутствует в профиле OMP; сначала выберите её через <code>/models</code>.</blockquote>',
-        {
-          message_thread_id: message.message_thread_id,
-          reply_to_message_id: message.message_id,
-          parse_mode: "HTML",
-        },
+      await send(
+        "<blockquote><b>Нельзя определить effort.</b> Текущая модель отсутствует в профиле OMP; сначала выберите её через <code>/model</code>.</blockquote>",
       );
       return;
     }
@@ -1630,40 +1874,32 @@ export class MessageHandler {
     const level = args.trim().toLowerCase();
     if (level) {
       if (!supported.includes(level)) {
-        await this.client.sendMessage(
-          message.chat.id,
+        await send(
           `<blockquote><b>Effort <code>${escapeHtml(level)}</code> не поддерживается моделью ${escapeHtml(model.name)}.</b>\nДоступно: <code>${supported.join(", ")}</code></blockquote>`,
-          {
-            message_thread_id: message.message_thread_id,
-            reply_to_message_id: message.message_id,
-            parse_mode: "HTML",
-          },
         );
         return;
       }
-      this.agentBridge.setThinkingLevel(message.chat.id, level, message.message_thread_id);
-      await this.client.sendMessage(
-        message.chat.id,
-        `<blockquote><tg-emoji emoji-id="6138837841829957663">⚡️</tg-emoji> <b>Thinking level установлен:</b> <code>${level}</code></blockquote>`,
-        {
-          message_thread_id: message.message_thread_id,
-          reply_to_message_id: message.message_id,
-          parse_mode: "HTML",
-        },
+      this.agentBridge.setThinkingLevel(chatId, level, threadId);
+      await send(
+        `<blockquote><b>Уровень размышлений:</b> <code>${escapeHtml(level)}</code></blockquote>`,
+        { inline_keyboard: [] },
       );
       return;
     }
 
     const text = [
-      `<blockquote><tg-emoji emoji-id="6138837841829957663">⚡️</tg-emoji> <b>Модель:</b> <code>${escapeHtml(model.selector)}</code>\n<b>Текущий effort:</b> <code>${escapeHtml(session.thinkingLevel)}</code></blockquote>`,
+      `<blockquote><b>Модель:</b> <code>${escapeHtml(model.selector)}</code>\n<b>Размышления:</b> <code>${escapeHtml(session.thinkingLevel)}</code></blockquote>`,
       "",
-      '<tg-emoji emoji-id="5348202175875016422">📖</tg-emoji> <i>Выберите глубину цепочки рассуждений (reasoning):</i>',
+      "<i>Выберите поддерживаемый уровень effort:</i>",
     ].join("\n");
 
     const keyboard: TelegramInlineKeyboardMarkup = {
       inline_keyboard: supported.reduce<TelegramInlineKeyboardMarkup["inline_keyboard"]>(
         (rows, option, index) => {
-          const button = { text: option.toUpperCase(), callback_data: `thinking:${option}` };
+          const button = {
+            text: `${session.thinkingLevel === option ? "✓ " : ""}${option.toUpperCase()}`,
+            callback_data: `thinking:${option}`,
+          };
           if (index % 2 === 0) rows.push([button]);
           else rows[rows.length - 1].push(button);
           return rows;
@@ -1671,15 +1907,11 @@ export class MessageHandler {
         [],
       ),
     };
-    await this.client.sendMessage(message.chat.id, text, {
-      message_thread_id: message.message_thread_id,
-      reply_to_message_id: message.message_id,
-      reply_markup: keyboard,
-      parse_mode: "HTML",
-    });
+    keyboard.inline_keyboard.push([{ text: "← Настройки", callback_data: "settings" }]);
+    await send(text, keyboard);
   }
 
-  private async handleStatus(message: TelegramMessage): Promise<void> {
+  private async handleStatus(message: TelegramMessage, editMessage?: TelegramMessage): Promise<void> {
     const session = await this.agentBridge.getOrCreateSession(
       message.chat.id,
       message.from?.id || 0,
@@ -1687,41 +1919,56 @@ export class MessageHandler {
       message.message_thread_id,
     );
 
-    const uptimeSec = Math.floor((Date.now() - session.createdAt) / 1000);
-    const mins = Math.floor(uptimeSec / 60);
-    const secs = uptimeSec % 60;
+    const ageSec = Math.floor((Date.now() - session.createdAt) / 1000);
+    const mins = Math.floor(ageSec / 60);
+    const secs = ageSec % 60;
 
     const status = [
-      '<blockquote expandable><tg-emoji emoji-id="6136387648886935976">👑</tg-emoji> <b>Статус сессии OMP Agent:</b>\n' +
-        `• <tg-emoji emoji-id="6136441086870033177">🌟</tg-emoji> <b>Модель:</b> <code>${escapeHtml(session.model || "OMP Default")}</code>\n` +
-        `• <tg-emoji emoji-id="6136408896090150077">💎</tg-emoji> <b>Режим:</b> <code>${session.approvalMode}</code>\n` +
-        `• <tg-emoji emoji-id="6138837841829957663">⚡️</tg-emoji> <b>Thinking:</b> <code>${escapeHtml(session.thinkingLevel)}</code>\n` +
-        `• <tg-emoji emoji-id="6138879610386912023">✅</tg-emoji> <b>Активен:</b> <code>${session.isRunning ? "🟢 Выполняется" : "⚪ Ожидание"}</code>\n` +
-        `• <tg-emoji emoji-id="5350809706354993830">💸</tg-emoji> <b>Токены:</b> <code>${session.totalTokens.toLocaleString()}</code>\n` +
-        `• <tg-emoji emoji-id="5350809706354993830">💸</tg-emoji> <b>Затраты:</b> <code>$${session.totalCost.toFixed(4)}</code>\n` +
-        `• <tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> <b>Аптайм:</b> <code>${mins}м ${secs}с</code>\n` +
-        `• <tg-emoji emoji-id="5348222744473398688">📁</tg-emoji> <b>Проект:</b> <code>${escapeHtml(session.projectCwd || "воркспейс чата")}</code>\n` +
-        `• <tg-emoji emoji-id="5348222744473398688">📁</tg-emoji> <b>Воркспейс:</b> <code>${escapeHtml(session.workspaceDir)}</code></blockquote>`,
+      "<b>📊 Статус диалога</b>",
+      `<blockquote expandable>• Модель: <code>${escapeHtml(session.model || "OMP Default")}</code>\n` +
+        `• Режим: ${escapeHtml(APPROVAL_MODE_LABELS[session.approvalMode])}\n` +
+        `• Размышления: <code>${escapeHtml(session.thinkingLevel)}</code>\n` +
+        `• Состояние: ${session.isRunning ? "🟢 Выполняется" : "⚪ Ожидание"}\n` +
+        `• Очередь: <code>${session.queuedPrompts?.length ?? 0}</code>\n` +
+        `• Прогресс: ${escapeHtml(PROGRESS_MODE_LABELS[session.progressMode] || "Подробно (full)")}\n` +
+        `• Токены: <code>${session.totalTokens.toLocaleString()}</code>\n` +
+        `• Затраты: <code>$${session.totalCost.toFixed(4)}</code>\n` +
+        `• Возраст диалога: <code>${mins}м ${secs}с</code>\n` +
+        `• Проект: <code>${escapeHtml(session.projectCwd || "рабочая папка чата")}</code>\n` +
+        `• Рабочая папка: <code>${escapeHtml(session.workspaceDir)}</code></blockquote>`,
     ].join("\n");
 
-    const keyboard: TelegramInlineKeyboardMarkup = {
-      inline_keyboard: [
-        [
-          { text: "🔄 Обновить", callback_data: "cmd_status" },
-          { text: "🛑 Прервать задачу", callback_data: "cmd_cancel" },
-        ],
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [
+      [
+        { text: "🔄 Обновить", callback_data: "cmd_status" },
+        { text: "⚙️ Настройки", callback_data: "cmd_settings" },
       ],
-    };
+    ];
+    if (session.isRunning) {
+      rows.push([{ text: "⏹ Остановить", callback_data: "cmd_cancel", style: "danger" }]);
+    }
 
-    await this.client.sendMessage(message.chat.id, status, {
-      message_thread_id: message.message_thread_id,
-      reply_to_message_id: message.message_id,
-      reply_markup: keyboard,
-      parse_mode: "HTML",
-    });
+    if (editMessage) {
+      const edited = await this.editPickerMessage(
+        message.chat.id,
+        editMessage,
+        status,
+        { inline_keyboard: rows },
+        session.quietUpdates,
+      );
+      if (edited) return;
+    }
+    await this.sendPickerMessage(
+      message.chat.id,
+      message.message_thread_id,
+      status,
+      { inline_keyboard: rows },
+      message.message_id,
+      session.quietUpdates ?? false,
+    );
   }
 
-  private async handleTools(message: TelegramMessage): Promise<void> {
+  private async handleTools(message: TelegramMessage, editMessage?: TelegramMessage): Promise<void> {
     let availableTools: Array<{ name: string; description: string }>;
     try {
       availableTools = await this.agentBridge.listTools();
@@ -1732,47 +1979,499 @@ export class MessageHandler {
       ? availableTools.map((tool) => `• <code>${escapeHtml(tool.name)}</code> — ${escapeHtml(tool.description)}`).join("\n")
       : "Не удалось получить список инструментов. Проверьте журнал сервера.";
     const tools = [
-      '<b><tg-emoji emoji-id="5348318754172331709">✏️</tg-emoji> Доступные инструменты OMP Agent:</b>',
+      "<b>✏️ Инструменты OMP</b>",
       "",
-      `<blockquote expandable><tg-emoji emoji-id="6138837841829957663">⚡️</tg-emoji> <b>Системные инструменты:</b>\n${toolLines}</blockquote>`,
+      `<blockquote expandable>${toolLines}</blockquote>`,
     ].join("\n");
 
-    await this.client.sendMessage(message.chat.id, tools, {
-      message_thread_id: message.message_thread_id,
-      reply_to_message_id: message.message_id,
-      parse_mode: "HTML",
+    if (editMessage) {
+      const edited = await this.editPickerMessage(message.chat.id, editMessage, tools, {
+        inline_keyboard: [],
+      });
+      if (edited) return;
+    }
+    await this.sendPickerMessage(
+      message.chat.id,
+      message.message_thread_id,
+      tools,
+      { inline_keyboard: [] },
+      message.message_id,
+    );
+  }
+
+  private async handleSettings(message: TelegramMessage): Promise<void> {
+    await this.renderSettings({
+      chatId: message.chat.id,
+      threadId: message.message_thread_id,
+      page: "home",
+      replyToMessageId: message.message_id,
     });
   }
 
-  private async handleWorkspace(message: TelegramMessage): Promise<void> {
+  private async renderSettings(params: {
+    chatId: number;
+    threadId?: number;
+    page: "home" | "agent" | "display" | "notify";
+    editMessage?: TelegramMessage;
+    replyToMessageId?: number;
+  }): Promise<void> {
+    const { chatId, threadId, page } = params;
     const session = await this.agentBridge.getOrCreateSession(
-      message.chat.id,
+      chatId,
+      this.config.botOwnerId,
+      undefined,
+      threadId,
+    );
+    let text = "";
+    let rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [];
+
+    if (page === "home") {
+      text = [
+        "<b>⚙️ Настройки диалога</b>",
+        "<i>Настройки действуют для текущего диалога и сбрасываются при перезапуске бота.</i>",
+        "",
+        `<blockquote>Агент: <code>${escapeHtml(session.model || "OMP Default")}</code> · ${escapeHtml(APPROVAL_MODE_LABELS[session.approvalMode])}\n` +
+          `Размышления: <code>${escapeHtml(session.thinkingLevel)}</code>\n` +
+          `Отображение: ${escapeHtml(PROGRESS_MODE_LABELS[session.progressMode] || PROGRESS_MODE_LABELS.full)}\n` +
+          `Уведомления: статус-реакции ${session.statusReactions ? "вкл" : "выкл"}, тихие обновления ${session.quietUpdates ? "вкл" : "выкл"}</blockquote>`,
+      ].join("\n");
+      rows = [
+        [
+          { text: "🤖 Агент", callback_data: "settings:agent" },
+          { text: "🖥 Отображение", callback_data: "settings:display" },
+        ],
+        [
+          { text: "🔔 Уведомления", callback_data: "settings:notify" },
+          { text: "Закрыть", callback_data: "pg:close" },
+        ],
+      ];
+    } else if (page === "agent") {
+      text = [
+        "<b>⚙️ Настройки → Агент</b>",
+        "",
+        `<blockquote>Модель: <code>${escapeHtml(session.model || "OMP Default")}</code>\n` +
+          `Режим: ${escapeHtml(APPROVAL_MODE_LABELS[session.approvalMode])}\n` +
+          `Размышления: <code>${escapeHtml(session.thinkingLevel)}</code></blockquote>`,
+      ].join("\n");
+      rows = [
+        [{ text: "🎯 Модель", callback_data: "settings:model" }],
+        [
+          { text: "🧠 Размышления", callback_data: "settings:thinking" },
+          { text: "🛡 Режим", callback_data: "settings:mode" },
+        ],
+        [{ text: "← Назад", callback_data: "settings" }],
+      ];
+    } else if (page === "display") {
+      const current = session.progressMode || "full";
+      text = [
+        "<b>⚙️ Настройки → Отображение</b>",
+        "",
+        "<i>Подробно показывает блоки размышлений и кода. Компактно оставляет статус, инструмент и ответ. Минимум показывает только индикатор работы.</i>",
+      ].join("\n");
+      rows = [
+        ...(["full", "compact", "minimal"] as ProgressMode[]).map((mode) => [
+          {
+            text: `${current === mode ? "✓ " : ""}${PROGRESS_MODE_LABELS[mode]}`,
+            callback_data: `settings:progress:${mode}`,
+          },
+        ]),
+        [{ text: "← Назад", callback_data: "settings" }],
+      ];
+    } else {
+      text = [
+        "<b>⚙️ Настройки → Уведомления</b>",
+        "",
+        `<blockquote>Статус-реакции: <b>${session.statusReactions ? "вкл" : "выкл"}</b>\n` +
+          `Тихие обновления: <b>${session.quietUpdates ? "вкл" : "выкл"}</b></blockquote>`,
+        "<i>Реакции: 👀 запрос принят, 👍 готово, 👎 ошибка, 🤔 остановлено. Модельные реакции остаются отдельными.</i>",
+      ].join("\n");
+      rows = [
+        [
+          {
+            text: `${session.statusReactions ? "✓ " : ""}Статус-реакции ${session.statusReactions ? "вкл" : "выкл"}`,
+            callback_data: `settings:reactions:${session.statusReactions ? "off" : "on"}`,
+          },
+        ],
+        [
+          {
+            text: `${session.quietUpdates ? "✓ " : ""}Тихие обновления ${session.quietUpdates ? "вкл" : "выкл"}`,
+            callback_data: `settings:quiet:${session.quietUpdates ? "off" : "on"}`,
+          },
+        ],
+        [{ text: "← Назад", callback_data: "settings" }],
+      ];
+    }
+
+    if (params.editMessage) {
+      const edited = await this.editPickerMessage(
+        chatId,
+        params.editMessage,
+        text,
+        { inline_keyboard: rows },
+        session.quietUpdates,
+      );
+      if (edited) return;
+    }
+    await this.sendPickerMessage(
+      chatId,
+      threadId,
+      text,
+      { inline_keyboard: rows },
+      params.replyToMessageId,
+      session.quietUpdates,
+    );
+  }
+
+  private async handleSettingsCallback(
+    query: TelegramCallbackQuery,
+    data: string,
+    chatId: number,
+    threadId: number | undefined,
+    message: TelegramMessage,
+  ): Promise<void> {
+    const ownerMessage: TelegramMessage = { ...message, from: query.from };
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
+      this.config.botOwnerId,
+      undefined,
+      threadId,
+    );
+    const action = data.slice("settings:".length);
+    const page = action as "home" | "agent" | "display" | "notify";
+    if (action === "agent" || action === "model" || action === "thinking" || action === "mode") {
+      await this.client.answerCallbackQuery(query.id);
+      if (action === "model") {
+        await this.renderModelPicker({
+          chatId,
+          threadId,
+          query: "",
+          page: 0,
+          editMessage: message,
+        });
+      } else if (action === "thinking") {
+        await this.handleThinking(ownerMessage, "", message);
+      } else if (action === "mode") {
+        await this.handleApprovalMode(ownerMessage, "", message);
+      } else {
+        await this.renderSettings({ chatId, threadId, page: "agent", editMessage: message });
+      }
+      return;
+    }
+    if (action === "display" || action === "notify" || action === "home") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.renderSettings({ chatId, threadId, page: page, editMessage: message });
+      return;
+    }
+    if (action.startsWith("progress:")) {
+      const mode = action.slice("progress:".length) as ProgressMode;
+      if (!["full", "compact", "minimal"].includes(mode)) {
+        await this.client.answerCallbackQuery(query.id, { text: "Недопустимый режим", show_alert: true });
+        return;
+      }
+      await this.client.answerCallbackQuery(query.id, { text: `Прогресс: ${PROGRESS_MODE_LABELS[mode]}` });
+      this.agentBridge.setProgressMode(chatId, mode, threadId);
+      await this.renderSettings({ chatId, threadId, page: "display", editMessage: message });
+      return;
+    }
+    if (action.startsWith("reactions:")) {
+      const enabled = action.endsWith(":on");
+      await this.client.answerCallbackQuery(query.id, {
+        text: `Статус-реакции: ${enabled ? "вкл" : "выкл"}`,
+      });
+      this.agentBridge.setStatusReactions(chatId, enabled, threadId);
+      await this.renderSettings({ chatId, threadId, page: "notify", editMessage: message });
+      return;
+    }
+    if (action.startsWith("quiet:")) {
+      const enabled = action.endsWith(":on");
+      await this.client.answerCallbackQuery(query.id, {
+        text: `Тихие обновления: ${enabled ? "вкл" : "выкл"}`,
+      });
+      this.agentBridge.setQuietUpdates(chatId, enabled, threadId);
+      session.quietUpdates = enabled;
+      await this.renderSettings({ chatId, threadId, page: "notify", editMessage: message });
+      return;
+    }
+    await this.client.answerCallbackQuery(query.id);
+  }
+
+  private async handleWorkspace(message: TelegramMessage, editMessage?: TelegramMessage): Promise<void> {
+    const chatId = message.chat.id;
+    if (!this.isOwnerDm(chatId)) {
+      await this.sendPickerMessage(
+        chatId,
+        message.message_thread_id,
+        "<blockquote><b>Файлы проекта доступны только в личном чате с ботом.</b></blockquote>",
+        undefined,
+        message.message_id,
+      );
+      return;
+    }
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
       message.from?.id || 0,
       message.from?.username,
       message.message_thread_id,
     );
+    await this.renderWorkspaceBrowser({
+      chatId,
+      threadId: message.message_thread_id,
+      root: session.projectCwd || session.workspaceDir,
+      relative: "",
+      page: 0,
+      editMessage,
+      replyToMessageId: message.message_id,
+    });
+  }
 
-    let filesList = "(директория пуста)";
+  private async renderWorkspaceBrowser(params: {
+    chatId: number;
+    threadId?: number;
+    root: string;
+    relative: string;
+    page: number;
+    editMessage?: TelegramMessage;
+    replyToMessageId?: number;
+  }): Promise<void> {
+    const { chatId, threadId, root, relative } = params;
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
+      this.config.botOwnerId,
+      undefined,
+      threadId,
+    );
+    let entries: DirectoryEntry[];
     try {
-      const entries = await fs.readdir(session.workspaceDir);
-      if (entries.length > 0) {
-        filesList = entries.slice(0, 20).map((f) => `  • <code>${escapeHtml(f)}</code>`).join("\n");
+      entries = await listDirectory(root, relative);
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const errorText = `<blockquote><b>Не удалось открыть папку:</b>\n<code>${escapeHtml(relative || ".")}</code>\n${escapeHtml(detail)}</blockquote>`;
+      if (params.editMessage) {
+        if (await this.editPickerMessage(chatId, params.editMessage, errorText, { inline_keyboard: [] })) return;
       }
-    } catch {
-      // Ignored
+      await this.sendPickerMessage(chatId, threadId, errorText, undefined, params.replyToMessageId);
+      return;
     }
 
-    const text = [
-      `<blockquote><tg-emoji emoji-id="5348222744473398688">📁</tg-emoji> <b>Рабочая директория (Workspace):</b>\n<code>${escapeHtml(session.workspaceDir)}</code></blockquote>`,
-      "",
-      `<blockquote expandable><tg-emoji emoji-id="5348202175875016422">📖</tg-emoji> <b>Файлы в воркспейсе:</b>\n${filesList}</blockquote>`,
-    ].join("\n");
+    const totalPages = Math.max(1, Math.ceil(entries.length / WORKSPACE_PAGE_SIZE));
+    const page = Math.min(
+      Math.max(0, Number.isFinite(params.page) ? Math.trunc(params.page) : 0),
+      totalPages - 1,
+    );
+    const pageItems = entries.slice(page * WORKSPACE_PAGE_SIZE, (page + 1) * WORKSPACE_PAGE_SIZE);
+    const rows: TelegramInlineKeyboardMarkup["inline_keyboard"] = [];
 
-    await this.client.sendMessage(message.chat.id, text, {
-      message_thread_id: message.message_thread_id,
-      reply_to_message_id: message.message_id,
-      parse_mode: "HTML",
-    });
+    for (const entry of pageItems) {
+      const key = this.registerFileCallback(root, entry.relative);
+      const label = entry.kind === "dir" ? `📁 ${entry.name}` : `📄 ${entry.name}`;
+      if (entry.kind === "dir") {
+        rows.push([{ text: label, callback_data: `ws:dir:${key}:0` }]);
+      } else if (entry.kind === "file") {
+        rows.push([
+          { text: label, callback_data: `ws:dl:${key}` },
+          { text: "📋 Путь", copy_text: { text: path.join(root, entry.relative) } },
+        ]);
+      } else {
+        rows.push([{ text: `📎 ${entry.name}`, callback_data: `ws:dl:${key}` }]);
+      }
+    }
+
+    if (totalPages > 1) {
+      const dirKey = this.registerFileCallback(root, relative);
+      rows.push(
+        this.buildPickerNavRow(
+          page > 0 ? `ws:dir:${dirKey}:${page - 1}` : null,
+          page,
+          totalPages,
+          page < totalPages - 1 ? `ws:dir:${dirKey}:${page + 1}` : null,
+        ),
+      );
+    }
+    if (relative) {
+      const parent = path.posix.dirname(relative);
+      const parentRelative = parent === "." ? "" : parent;
+      rows.push([
+        {
+          text: "↩ Вверх",
+          callback_data: `ws:dir:${this.registerFileCallback(root, parentRelative)}:0`,
+        },
+      ]);
+    }
+    rows.push([{ text: "Закрыть", callback_data: "pg:close" }]);
+
+    const header = [
+      "<b>📁 Файлы проекта</b>",
+      `<code>${escapeHtml(path.join(root, relative) || root)}</code>`,
+      `<i>Страница ${page + 1}/${totalPages} · владелец DM${session.quietUpdates ? " · тихо" : ""}</i>`,
+    ];
+    const text =
+      entries.length === 0
+        ? [...header, "", "<i>(папка пуста)</i>"].join("\n")
+        : [
+            ...header,
+            "",
+            "<i>Папки открываются по нажатию. Файл можно скачать; «Путь» копирует полный путь.</i>",
+          ].join("\n");
+
+    if (params.editMessage) {
+      if (
+        await this.editPickerMessage(
+          chatId,
+          params.editMessage,
+          text,
+          { inline_keyboard: rows },
+          session.quietUpdates ?? false,
+        )
+      ) {
+        return;
+      }
+    }
+    await this.sendPickerMessage(
+      chatId,
+      threadId,
+      text,
+      { inline_keyboard: rows },
+      params.replyToMessageId,
+      session.quietUpdates ?? false,
+    );
+  }
+
+  private async handleFileCallback(
+    query: TelegramCallbackQuery,
+    data: string,
+    chatId: number,
+    threadId: number | undefined,
+    message: TelegramMessage,
+  ): Promise<void> {
+    if (!this.isOwnerDm(chatId)) {
+      await this.client.answerCallbackQuery(query.id, {
+        text: "Файлы проекта доступны только в личном чате с ботом.",
+        show_alert: true,
+      });
+      return;
+    }
+    const [, action, key, pageRaw] = data.split(":");
+    const entry = this.fileCallbacks.get(key ?? "");
+    if (!entry) {
+      await this.client.answerCallbackQuery(query.id, {
+        text: "Список файлов устарел. Откройте /workspace ещё раз.",
+        show_alert: true,
+      });
+      return;
+    }
+    if (action === "dir") {
+      await this.client.answerCallbackQuery(query.id);
+      await this.renderWorkspaceBrowser({
+        chatId,
+        threadId,
+        root: entry.root,
+        relative: entry.relative,
+        page: Number(pageRaw) || 0,
+        editMessage: message,
+      });
+      return;
+    }
+    if (action === "dl") {
+      await this.client.answerCallbackQuery(query.id, { text: "Отправляю файл…" });
+      const session = await this.agentBridge.getOrCreateSession(
+        chatId,
+        this.config.botOwnerId,
+        undefined,
+        threadId,
+      );
+      const root = session.projectCwd || session.workspaceDir;
+      if (path.resolve(root) !== path.resolve(entry.root)) {
+        await this.sendPickerMessage(
+          chatId,
+          threadId,
+          "<blockquote><b>Файл относится к другой папке проекта.</b> Откройте <code>/workspace</code> ещё раз.</blockquote>",
+          undefined,
+          message.message_id,
+        );
+        return;
+      }
+      try {
+        const file = await getDeliverableFile(
+          entry.root,
+          entry.relative,
+          Math.min(this.config.maxAttachmentBytes, MAX_OUTBOUND_FILE_BYTES),
+        );
+        await this.client.sendLocalDocument(chatId, file.path, file.name, "📁 Файл проекта", {
+          message_thread_id: threadId,
+          reply_to_message_id: message.message_id,
+          parse_mode: "HTML",
+        });
+      } catch (err: unknown) {
+        const detail = err instanceof Error ? err.message : String(err);
+        await this.sendPickerMessage(
+          chatId,
+          threadId,
+          `<blockquote><b>Не удалось отправить файл:</b>\n${escapeHtml(detail)}</blockquote>`,
+          undefined,
+          message.message_id,
+        );
+      }
+      return;
+    }
+    await this.client.answerCallbackQuery(query.id);
+  }
+
+  private async handleExport(message: TelegramMessage): Promise<void> {
+    const chatId = message.chat.id;
+    if (!this.isOwnerDm(chatId)) {
+      await this.sendPickerMessage(
+        chatId,
+        message.message_thread_id,
+        "<blockquote><b>Экспорт сессии доступен только в личном чате с ботом.</b></blockquote>",
+        undefined,
+        message.message_id,
+      );
+      return;
+    }
+    const session = await this.agentBridge.getOrCreateSession(
+      chatId,
+      message.from?.id || 0,
+      message.from?.username,
+      message.message_thread_id,
+    );
+    try {
+      const names = await fs.readdir(session.sessionDir);
+      const candidates = names.filter((name) => name.endsWith(".jsonl"));
+      let latest: { name: string; mtime: number } | undefined;
+      for (const name of candidates) {
+        const stat = await fs.stat(path.join(session.sessionDir, name));
+        if (!latest || stat.mtimeMs > latest.mtime) latest = { name, mtime: stat.mtimeMs };
+      }
+      if (!latest) {
+        await this.sendPickerMessage(
+          chatId,
+          message.message_thread_id,
+          "<blockquote><b>В текущем диалоге ещё нет файла сессии для экспорта.</b></blockquote>",
+          undefined,
+          message.message_id,
+        );
+        return;
+      }
+      const file = await getDeliverableFile(
+        session.sessionDir,
+        latest.name,
+        Math.min(this.config.maxAttachmentBytes, MAX_OUTBOUND_FILE_BYTES),
+      );
+      await this.client.sendLocalDocument(chatId, file.path, file.name, "📤 Экспорт сессии OMP", {
+        message_thread_id: message.message_thread_id,
+        reply_to_message_id: message.message_id,
+        parse_mode: "HTML",
+      });
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      await this.sendPickerMessage(
+        chatId,
+        message.message_thread_id,
+        `<blockquote><b>Не удалось экспортировать сессию:</b>\n${escapeHtml(detail)}</blockquote>`,
+        undefined,
+        message.message_id,
+      );
+    }
   }
 
   /** Sessions of the current project: all local omp sessions + archived bot dialogs. */
@@ -1813,6 +2512,8 @@ export class MessageHandler {
     page: number;
     editMessage?: TelegramMessage;
     replyToMessageId?: number;
+    query?: string;
+    queryKey?: string;
   }): Promise<void> {
     const { chatId, threadId, kind } = params;
     const session = await this.agentBridge.getOrCreateSession(
@@ -1832,6 +2533,19 @@ export class MessageHandler {
       const collected = await this.collectResumeEntries(session, chatId, threadId);
       projectCwd = collected.projectCwd;
       entries = collected.entries;
+    }
+
+    const query =
+      kind === "resume"
+        ? (params.query ?? (params.queryKey ? this.sessionQueryCallbacks.get(params.queryKey) : undefined) ?? "").trim()
+        : "";
+    if (query) {
+      const needle = query.toLowerCase();
+      entries = entries.filter((entry) =>
+        [entry.summary.title, entry.summary.id, entry.summary.path, entry.value].some(
+          (value) => typeof value === "string" && value.toLowerCase().includes(needle),
+        ),
+      );
     }
 
     const send = async (text: string, markup?: TelegramInlineKeyboardMarkup): Promise<void> => {
@@ -1856,7 +2570,9 @@ export class MessageHandler {
     if (total === 0) {
       await send(
         kind === "resume"
-          ? `<blockquote><b>🕘 Сессии проекта</b>\n<code>${escapeHtml(projectCwd)}</code></blockquote>\n\n<i>В этом проекте ещё нет сессий omp. Выберите другой проект: <code>/new</code></i>`
+          ? query
+            ? `<blockquote><b>🕘 Сессии проекта</b>\nПоиск: <code>${escapeHtml(query)}</code>\n<code>${escapeHtml(projectCwd)}</code></blockquote>\n\n<i>Сессии не найдены. Откройте <code>/resume</code> для полного списка.</i>`
+            : `<blockquote><b>🕘 Сессии проекта</b>\n<code>${escapeHtml(projectCwd)}</code></blockquote>\n\n<i>В этом проекте ещё нет сессий omp. Выберите другой проект: <code>/new</code></i>`
           : "<blockquote><b>📥 Локальные сессии OMP</b></blockquote>\n\n<i>Локальных сессий omp не найдено.</i>",
       );
       return;
@@ -1871,21 +2587,23 @@ export class MessageHandler {
     ];
 
     if (totalPages > 1) {
+      const queryKey = query ? this.registerSessionQuery(query) : undefined;
+      const suffix = queryKey ? `:${queryKey}` : "";
       rows.push(
         this.buildPickerNavRow(
-          page > 0 ? `pg:${kind}:${page - 1}` : null,
+          page > 0 ? `pg:${kind}:${page - 1}${suffix}` : null,
           page,
           totalPages,
-          page < totalPages - 1 ? `pg:${kind}:${page + 1}` : null,
+          page < totalPages - 1 ? `pg:${kind}:${page + 1}${suffix}` : null,
         ),
       );
     }
-    rows.push([{ text: "✖️ Закрыть", style: "danger", callback_data: "pg:close" }]);
+    rows.push([{ text: "Закрыть", callback_data: "pg:close" }]);
 
     const pageLabel = `Страница ${page + 1}/${totalPages}`;
     const header =
       kind === "resume"
-        ? `<b>🕘 Сессии проекта</b>\n<code>${escapeHtml(projectCwd)}</code>\n<i>Всего: ${total} · ${pageLabel}</i>`
+        ? `<b>🕘 Сессии проекта</b>\n<code>${escapeHtml(projectCwd)}</code>\n<i>${query ? `Поиск: <code>${escapeHtml(query)}</code> · Найдено: ${total}` : `Всего: ${total}`} · ${pageLabel}</i>`
         : `<b>📥 Локальные сессии OMP</b>\n<i>Всего: ${total} · ${pageLabel}</i>`;
     const lines = pageItems.map((entry, index) =>
       this.formatSessionLine(index, entry.summary, entry.kind === "resume" ? "🗄" : "📄", kind === "import"),
@@ -1899,23 +2617,25 @@ export class MessageHandler {
     await send(text, { inline_keyboard: rows });
   }
 
-  private async handleImport(message: TelegramMessage, args: string): Promise<void> {
+  private async handleImport(
+    message: TelegramMessage,
+    args: string,
+    editMessage?: TelegramMessage,
+  ): Promise<void> {
     const query = args.trim();
     if (query) {
       const match = await this.agentBridge.findLocalSession(query);
       if (!match) {
-        await this.client.sendMessage(
+        await this.sendPickerMessage(
           message.chat.id,
+          message.message_thread_id,
           `<blockquote><b>Локальная сессия не найдена:</b> <code>${escapeHtml(query)}</code>\nОткройте список командой <code>/import</code>.</blockquote>`,
-          {
-            message_thread_id: message.message_thread_id,
-            reply_to_message_id: message.message_id,
-            parse_mode: "HTML",
-          },
+          undefined,
+          message.message_id,
         );
         return;
       }
-      await this.performImport(message, match.path);
+      await this.performImport(message, match.path, this.ephemeralFor(message.chat.id));
       return;
     }
 
@@ -1924,11 +2644,16 @@ export class MessageHandler {
       chatId: message.chat.id,
       threadId: message.message_thread_id,
       page: 0,
+      editMessage,
       replyToMessageId: message.message_id,
     });
   }
 
-  private async handleResume(message: TelegramMessage, args: string): Promise<void> {
+  private async handleResume(
+    message: TelegramMessage,
+    args: string,
+    editMessage?: TelegramMessage,
+  ): Promise<void> {
     const chatId = message.chat.id;
     const threadId = message.message_thread_id;
     const query = args.trim();
@@ -1942,7 +2667,7 @@ export class MessageHandler {
       );
       const { entries } = await this.collectResumeEntries(session, chatId, threadId);
       const byIndex = Number(query);
-      const match =
+      const direct =
         Number.isSafeInteger(byIndex) && byIndex >= 1 && byIndex <= entries.length
           ? entries[byIndex - 1]
           : entries.find(
@@ -1951,22 +2676,42 @@ export class MessageHandler {
                 entry.value.startsWith(query) ||
                 entry.summary.id.startsWith(query),
             );
+      const needle = query.toLowerCase();
+      const searched = direct
+        ? []
+        : entries.filter((entry) =>
+            [entry.summary.title, entry.summary.id, entry.summary.path, entry.value].some(
+              (value) => typeof value === "string" && value.toLowerCase().includes(needle),
+            ),
+          );
+      const match = direct ?? (searched.length === 1 ? searched[0] : undefined);
       if (!match) {
-        await this.client.sendMessage(
+        if (searched.length > 1) {
+          await this.renderSessionPicker({
+            kind: "resume",
+            chatId,
+            threadId,
+            page: 0,
+            query,
+            editMessage,
+            replyToMessageId: message.message_id,
+          });
+          return;
+        }
+        await this.sendPickerMessage(
           chatId,
+          threadId,
           `<blockquote><b>Сессия не найдена:</b> <code>${escapeHtml(query)}</code>\nОткройте список командой <code>/resume</code>.</blockquote>`,
-          {
-            message_thread_id: threadId,
-            reply_to_message_id: message.message_id,
-            parse_mode: "HTML",
-          },
+          undefined,
+          message.message_id,
         );
         return;
       }
+      const ephemeral = this.ephemeralFor(chatId);
       if (match.kind === "resume") {
-        await this.performResume(message, match.value);
+        await this.performResume(message, match.value, ephemeral);
       } else {
-        await this.performImport(message, match.value);
+        await this.performImport(message, match.value, ephemeral);
       }
       return;
     }
@@ -1976,6 +2721,7 @@ export class MessageHandler {
       chatId,
       threadId,
       page: 0,
+      editMessage,
       replyToMessageId: message.message_id,
     });
   }
@@ -2009,17 +2755,21 @@ export class MessageHandler {
       return true;
     } catch (err: unknown) {
       const detail = err instanceof Error ? err.message : String(err);
-      await this.client.sendMessage(
-        chatId,
-        `<blockquote><b>Не удалось импортировать сессию:</b>\n${escapeHtml(detail)}</blockquote>`,
-        {
-          message_thread_id: threadId,
-          parse_mode: "HTML",
-          ...(ephemeral
-            ? { ephemeral_message_parameters: ephemeral }
-            : { reply_to_message_id: message.message_id }),
-        },
-      );
+      try {
+        await this.client.sendMessage(
+          chatId,
+          `<blockquote><b>Не удалось импортировать сессию:</b>\n${escapeHtml(detail)}</blockquote>`,
+          {
+            message_thread_id: threadId,
+            parse_mode: "HTML",
+            ...(ephemeral
+              ? { ephemeral_message_parameters: ephemeral }
+              : { reply_to_message_id: message.message_id }),
+          },
+        );
+      } catch {
+        // Never fall back to a public group message when ephemeral delivery fails.
+      }
       return false;
     }
   }
@@ -2053,37 +2803,43 @@ export class MessageHandler {
       return true;
     } catch (err: unknown) {
       const detail = err instanceof Error ? err.message : String(err);
-      await this.client.sendMessage(
-        chatId,
-        `<blockquote><b>Не удалось восстановить диалог:</b>\n${escapeHtml(detail)}</blockquote>`,
-        {
-          message_thread_id: threadId,
-          parse_mode: "HTML",
-          ...(ephemeral
-            ? { ephemeral_message_parameters: ephemeral }
-            : { reply_to_message_id: message.message_id }),
-        },
-      );
+      try {
+        await this.client.sendMessage(
+          chatId,
+          `<blockquote><b>Не удалось восстановить диалог:</b>\n${escapeHtml(detail)}</blockquote>`,
+          {
+            message_thread_id: threadId,
+            parse_mode: "HTML",
+            ...(ephemeral
+              ? { ephemeral_message_parameters: ephemeral }
+              : { reply_to_message_id: message.message_id }),
+          },
+        );
+      } catch {
+        // Never fall back to a public group message when ephemeral delivery fails.
+      }
       return false;
     }
   }
 
   private async handleCancel(message: TelegramMessage): Promise<void> {
-    const cancelled = this.agentBridge.cancelTask(message.chat.id, message.message_thread_id);
-    if (cancelled) {
-      await this.client.sendMessage(
-        message.chat.id,
-        '<blockquote><tg-emoji emoji-id="5350400112503845756">🔥</tg-emoji> <b>Задача остановлена:</b>\nАктивный процесс агента был немедленно прерван.</blockquote>',
-        {
-          message_thread_id: message.message_thread_id,
-          reply_to_message_id: message.message_id,
-          parse_mode: "HTML",
-        },
-      );
+    const result = this.agentBridge.cancelActiveAndQueue(message.chat.id, message.message_thread_id);
+    if (result.active || result.cleared > 0) {
+      const lines = [
+        "<blockquote><b>⏹ Остановка</b>",
+        result.active ? "Активный процесс агента прерван." : "Активного процесса уже нет.",
+        result.cleared > 0 ? `Из очереди удалено: ${result.cleared}.` : "Очередь пуста.",
+        "</blockquote>",
+      ].join("\n");
+      await this.client.sendMessage(message.chat.id, lines, {
+        message_thread_id: message.message_thread_id,
+        reply_to_message_id: message.message_id,
+        parse_mode: "HTML",
+      });
     } else {
       await this.client.sendMessage(
         message.chat.id,
-        '<blockquote><tg-emoji emoji-id="6136155901041578903">✨</tg-emoji> В данный момент нет активных задач для отмены.</blockquote>',
+        "<blockquote>В данный момент нет активных задач и очереди.</blockquote>",
         {
           message_thread_id: message.message_thread_id,
           reply_to_message_id: message.message_id,

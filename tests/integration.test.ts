@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { TelegramClient } from "../src/bot/telegram-client";
 import { loadConfig } from "../src/core/config";
 
@@ -104,5 +107,90 @@ describe("Telegram Client & Config", () => {
       if (previous === undefined) delete process.env.ENABLE_PREMIUM_EMOJI;
       else process.env.ENABLE_PREMIUM_EMOJI = previous;
     }
+  });
+
+  test("default prompts do not force custom emoji or blockquotes in every response", () => {
+    const config = loadConfig({ telegramToken: "mock-token", botOwnerId: 123456789 });
+    expect(config.systemPrompt).not.toContain("EVERY response");
+    expect(config.systemPrompt).not.toContain("Never omit");
+
+    const premium = loadConfig({
+      telegramToken: "mock-token",
+      botOwnerId: 123456789,
+      enablePremiumEmoji: true,
+      systemPrompt: undefined,
+    });
+    expect(premium.systemPrompt).not.toContain("EVERY response");
+    process.env.ENABLE_PREMIUM_EMOJI = "true";
+    try {
+      const premiumEnv = loadConfig({ telegramToken: "mock-token", botOwnerId: 123456789 });
+      expect(premiumEnv.systemPrompt).not.toContain("Never omit");
+    } finally {
+      delete process.env.ENABLE_PREMIUM_EMOJI;
+    }
+  });
+
+  test("sendLocalDocument uploads multipart form data with options", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-upload-"));
+    let captured: { url: string; method?: string; body?: FormData } | undefined;
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      captured = {
+        url: String(url),
+        method: init?.method,
+        body: init?.body instanceof FormData ? init.body : undefined,
+      };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: { message_id: 12, date: 0, chat: { id: 42, type: "private" } },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    try {
+      await fs.writeFile(path.join(root, "note.txt"), "hello");
+      const client = new TelegramClient("123456:TEST_TOKEN_FOR_MOCK_ONLY");
+      const result = await client.sendLocalDocument(
+        42,
+        path.join(root, "note.txt"),
+        "note.txt",
+        "Отчёт",
+        {
+          message_thread_id: 7,
+          reply_to_message_id: 8,
+          parse_mode: "HTML",
+          disable_notification: true,
+        },
+      );
+      expect(result.message_id).toBe(12);
+      expect(captured?.url).toContain("/sendDocument");
+      expect(captured?.method).toBe("POST");
+      expect(captured?.body?.get("chat_id")).toBe("42");
+      expect(captured?.body?.get("document")).toBeTruthy();
+      expect(captured?.body?.get("caption")).toBe("Отчёт");
+      expect(captured?.body?.get("message_thread_id")).toBe("7");
+      expect(captured?.body?.get("reply_to_message_id")).toBe("8");
+      expect(captured?.body?.get("disable_notification")).toBe("true");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("sendMessage forwards disable_notification in JSON", async () => {
+    let body: Record<string, unknown> | undefined;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: { message_id: 1, date: 0, chat: { id: 42, type: "private" } },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    const client = new TelegramClient("123456:TEST_TOKEN_FOR_MOCK_ONLY");
+    await client.sendMessage(42, "quiet", { disable_notification: true });
+    expect(body?.disable_notification).toBe(true);
   });
 });

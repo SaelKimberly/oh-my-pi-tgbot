@@ -22,6 +22,7 @@ export interface SendMessageOptions {
   message_thread_id?: number;
   parse_mode?: "HTML" | "MarkdownV2" | "Markdown";
   disable_web_page_preview?: boolean;
+  disable_notification?: boolean;
   reply_to_message_id?: number;
   reply_markup?: TelegramReplyMarkup;
   ephemeral_message_parameters?: EphemeralMessageParameters;
@@ -30,6 +31,7 @@ export interface SendMessageOptions {
 export interface EditMessageOptions {
   parse_mode?: "HTML" | "MarkdownV2" | "Markdown";
   disable_web_page_preview?: boolean;
+  disable_notification?: boolean;
   reply_markup?: TelegramInlineKeyboardMarkup;
 }
 
@@ -140,6 +142,44 @@ export class TelegramClient {
         if (attempt === retries - 1) {
           throw err;
         }
+        await this.wait(1000 * (attempt + 1), signal);
+      }
+    }
+    throw new Error(`Telegram API [${endpoint}] failed after ${retries} attempts.`);
+  }
+
+  private async requestForm<T>(
+    endpoint: string,
+    form: FormData,
+    retries = 3,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const url = `${this.baseUrl}/${endpoint}`;
+    for (let attempt = 0; attempt < retries; attempt++) {
+      try {
+        const timeoutSignal = AbortSignal.timeout(60_000);
+        const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+        const response = await fetch(url, { method: "POST", body: form, signal: requestSignal });
+        const data = (await response.json()) as {
+          ok: boolean;
+          result: T;
+          description?: string;
+          error_code?: number;
+          parameters?: { retry_after?: number };
+        };
+        if (data.ok) return data.result;
+        if (data.error_code === 429 && data.parameters?.retry_after) {
+          await this.wait(Math.min((data.parameters.retry_after + 1) * 1000, 60_000), signal);
+          continue;
+        }
+        throw new TelegramApiError(
+          `Telegram API [${endpoint}] error (${data.error_code}): ${data.description}`,
+          response.status >= 500,
+        );
+      } catch (err: unknown) {
+        if (signal?.aborted) throw err;
+        if (err instanceof TelegramApiError && !err.retryable) throw err;
+        if (attempt === retries - 1) throw err;
         await this.wait(1000 * (attempt + 1), signal);
       }
     }
@@ -438,6 +478,33 @@ export class TelegramClient {
       3,
       signal,
     );
+  }
+
+  /** Send a local file as a multipart document upload. */
+  async sendLocalDocument(
+    chat_id: number | string,
+    filePath: string,
+    filename: string,
+    caption?: string,
+    options?: SendMessageOptions,
+    signal?: AbortSignal,
+  ): Promise<TelegramMessage> {
+    const bytes = await fs.readFile(filePath);
+    const form = new FormData();
+    form.append("chat_id", String(chat_id));
+    form.append("document", new Blob([new Uint8Array(bytes)]), filename);
+    const sanitizedCaption = this.sanitizeHtml(caption, options?.parse_mode);
+    if (sanitizedCaption) form.append("caption", sanitizedCaption);
+    if (options?.parse_mode) form.append("parse_mode", options.parse_mode);
+    if (options?.message_thread_id !== undefined) {
+      form.append("message_thread_id", String(options.message_thread_id));
+    }
+    if (options?.reply_to_message_id !== undefined) {
+      form.append("reply_to_message_id", String(options.reply_to_message_id));
+    }
+    if (options?.disable_notification) form.append("disable_notification", "true");
+    if (options?.reply_markup) form.append("reply_markup", JSON.stringify(options.reply_markup));
+    return this.requestForm<TelegramMessage>("sendDocument", form, 3, signal);
   }
 
   async setMyCommands(

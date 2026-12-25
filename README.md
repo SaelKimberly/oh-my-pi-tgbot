@@ -41,7 +41,8 @@ Combining the emotional responsiveness and live streaming patterns of **Geminka 
   - Private chats: native animated drafts (`sendMessageDraft`, `can_stop`) with Telegram's own Stop button — pressing it aborts the omp process (`stopped_message_generation`); the final answer is delivered as one Rich Message (`sendRichMessage`: native tables, collapsible long code blocks, expandable quotes) up to the Bot API rich limit (~32k chars / 500 blocks) — long answers no longer split into multiple messages.
   - Groups/topics and standard HTML: edit-based progress messages with a `⏹ Стоп` button and debouncing (~1.2s) to prevent Telegram API `429 Too Many Requests`. Final output that fits one message is sent as-is (no buttons); longer output becomes a **paged view**: semantic page splits on headings/paragraphs (mid-paragraph only as a last resort), a small `Стр. N/M` label, and just two inline buttons `◀` / `▶` (disabled at the ends) that edit the same message page-by-page (`pgm:<id>:<page>`).
     - Minimalistic turn footer appended to the final reply (native `<footer>` rich block in private rich messages, italic line in groups): duration, per-turn tokens, cost (when non-zero), model (short name) and resolved thinking level using omp's circle glyphs — `○ off/min · ◔ low · ◑ med · ◒ high · ◕ xhigh · 🔥 max` — e.g. `⏱ 4.6s · 🎫 21.7k tok · 💵 $0.0033 · ⚡ deepseek-v4.1-flash · ◔ low (auto)`.
-  - Live block view during a turn: the latest thinking or code block is shown expanded, previous recent blocks are grouped in a collapsible note (`<details>` in rich drafts, expandable blockquote in groups), and older blocks collapse into an emoji strip on the top line (🧠 thinking, 💻 bash, 📖 read, ✏️ edit, 📝 write, 🔍 search, 🌐 web, 🤖 subagent, 📄 code block; beyond 10 markers it shows `[+N]` and the latest 10).
+  - Live block view during a turn: the latest thinking or code block is shown expanded, previous recent blocks are grouped in a collapsible note (`<details>` in rich drafts, expandable blockquote in groups), and older blocks collapse into an emoji strip on the top line (🧠 thinking, 💻 bash, 📖 read, ✏️ edit, 📝 write, 🔍 search, 🌐 web, 🤖 subagent, 📄 code block; beyond 10 markers it shows `[+N]` and the latest 10). `/settings → Отображение` switches between `full`, `compact` (status, elapsed time, tool count, answer; no thinking text), and `minimal` (static working marker); a throttled heartbeat repaints elapsed time during silent tool calls.
+  - Terminal states (`done`, `stopped`, `error`, and reserved `blocked`/`truncated`) render as a status block outside the answer body; provider errors are logged server-side instead of appended into the answer.
   - Live tool status badges during execution:
     - `⚙️ bash: [command]`
     - `📖 read: [path]`
@@ -51,7 +52,15 @@ Combining the emotional responsiveness and live streaming patterns of **Geminka 
     - `🌐 web_search: [query]`
     - `🤖 subagent: [task]`
 
-- 🪟 **Group-topic etiquette:** in group chats, pickers, recaps and confirmations are sent as ephemeral messages to the owner (`ephemeral_message_parameters`), paginated via `editEphemeralMessageText`, and closed via `deleteEphemeralMessage` — other members never see them.
+- 🪟 **Group-topic etiquette and privacy:** in group chats, pickers, recaps, status/tool screens and confirmations are sent as ephemeral messages to the owner (`ephemeral_message_parameters`), paginated via `editEphemeralMessageText`, and closed via `deleteEphemeralMessage`. If ephemeral delivery or editing fails, the bot does not fall back to a public group message.
+
+- 📬 **Busy prompt queue:** Sending another prompt while omp is running queues it (bounded FIFO, default max 5) with an ack and a withdraw button. `/cancel` aborts the active run and clears the queue. Steering is not implemented because `omp -p` has no verified control channel.
+
+- ⚙️ **`/settings` hub:** In-memory per-dialog settings for progress mode (`full`/`compact`/`minimal`), optional status reactions (`👀` accepted, `👍` done, `👎` error, `🤔` stopped), quiet status/refresh updates, plus routes to model/thinking/mode pickers. Settings reset on restart; env-only infrastructure is not exposed as fake toggles.
+
+- 📁 **Owner-DM file tools:** `/workspace` browses the selected project root with paginated directory navigation, file download, and `copy_text` path buttons; `/export` sends the current session JSONL; `[SEND_FILE:path|caption]` artifacts from an owner-DM answer are validated, stripped from visible text, and delivered as documents. All paths are confined to the allowed root (traversal and symlink escape rejected).
+
+- 🔎 **Session search and quoted context:** `/resume <text>` filters project sessions by title/id/path while preserving pagination; replies and selected quotes are passed as labeled, escaped reference context, not instructions. Forum topic root replies are ignored. Voice notes/audio remain file attachments (no STT).
 
 - 📁 **Per-Chat Session & Workspace Isolation:**
   - Every user / group / topic gets an isolated session directory (`~/.omp/telegram-sessions/<chat_id>`) and independent working directory (`~/.omp/telegram-workspaces/<chat_id>`).
@@ -63,14 +72,14 @@ Combining the emotional responsiveness and live streaming patterns of **Geminka 
 
 - 💎 **Telegram Premium & Interactive Markup:**
   - Optional Telegram Premium custom emojis: `<tg-emoji emoji-id="...">✨</tg-emoji>` — opt-in via `ENABLE_PREMIUM_EMOJI=true` (requires the bot owner to have Telegram Premium; otherwise tags are stripped to plain emoji).
-  - Message reactions: `<tg-react emoji="🔥"/>`, `<tg-react emoji="❤"/>` (automatically added to user's message).
+  - Optional model reactions: `<tg-react emoji="🔥"/>`, `<tg-react emoji="❤"/>` (automatically added to user's message), separate from opt-in deterministic status reactions (`/settings → Уведомления`).
   - Sticker dispatching: `<tg-sticker tag="celebration"/>`.
 
 - 📎 **Multi-Modal Attachment Ingestion:**
   - Inbound photos, code files, archives, documents, and voice notes are automatically downloaded into the workspace and referenced for agent analysis (`@downloads/file.ext`).
 
-- 🛑 **Instant Task Cancellation:**
-  - `/cancel` stops any active subagent or terminal process immediately.
+- 🛑 **Instant Task Cancellation and Queue Clearing:**
+  - `/cancel` stops any active subagent or terminal process immediately and clears pending queued prompts.
 
 ---
 
@@ -143,21 +152,31 @@ Or run the all-in-one deploy script:
 
 ## 📱 Bot Commands
 
-- `/start` — Greeting, overview, and current agent configuration.
-- `/help` — Complete command reference and markup guide.
+The owner slash menu is a compact primary surface: `/start`, `/new`, `/resume`, `/model`, `/settings`, `/status`, `/cancel`, `/help`. Advanced commands remain functional as typed commands/aliases and are documented in `/help`.
+
+- `/start` — Compact action card: new dialog, dialogs, model, settings, status, help; Stop appears only while a task is running.
 - `/new`, `/clear`, `/reset` — Start a new conversation: numbered-list picker of existing project folders where omp was used (most recent first; number buttons + pager arrows) plus **Detached** (fresh temp folder under `/tmp`, `%TEMP%` on Windows); the current conversation is archived (restorable via `/resume`). The chosen project root becomes `--cwd` for the new dialog.
-- `/import [id|path]` — Continue a local OMP session in this chat via omp's native `--fork` (the original local session is only read, never modified); sends a short recap. Without arguments, shows a paged inline picker of local sessions.
-- `/new-project <path>` (alias `/newproject`) — Create the folder if it doesn't exist (`~` expansion, relative paths resolve against the current project or home) and immediately start a fresh conversation rooted there; the current dialog is archived. Works in the command menu as `/newproject` (Telegram command names cannot contain a hyphen).
-- `/resume [number|id]` — Act like omp's session picker: lists **all sessions of the current project** — every local omp session in that project's session dir (📄, continued via `--fork` so the original is untouched) plus archived Telegram dialogs of this project (🗄). Full info (title, date, message count) is rendered as a numbered list in the message body, and the inline keyboard only carries compact number buttons `1…8` plus pager arrows `◀ 1/N ▶` and ✖️ Закрыть.
-- `/model [query]` — Numbered-list model picker (8 per page, recent models first, `✓` current, `★` recent, `🧠` reasoning): model names/selectors live in the message body, buttons are just numbers + pager arrows; `/model <substring>` filters the catalog (thousands of models) and selects directly on a unique match.
-- `/keyboard`, `/hide` — Show/hide an optional persistent quick-action reply keyboard (Новый · Диалоги · Модель · Размышления · Стоп · Статус); button labels map to the same commands.
-- `/thinking`, `/effort` — Select only effort levels advertised by the current model.
-- `/mode <yolo|write|always-ask>` — Set tool approval level.
-- `/status` — View uptime, token consumption, cost estimates, and workspace.
-- `/cancel` — Terminate currently running task immediately.
+- `/resume [number|id|text]` — Lists all sessions of the current project (local omp sessions 📄, continued via `--fork`, plus archived Telegram dialogs 🗄). A valid number selects directly; a session id/path prefix selects directly; otherwise the text filters titles/id/paths, preserving the query across pages. One match selects automatically.
+- `/model [query]` — Numbered-list model picker (8 per page, recent models first, `✓` current, `★` recent, `🧠` reasoning); `/model <substring>` filters the catalog and selects directly on a unique match.
+- `/settings` — Per-dialog in-memory settings: Agent (model/thinking/mode pickers), Display (full/compact/minimal progress), Notifications (status reactions, quiet updates). Labels show current values; choices edit in place with `✓`.
+- `/status` — Current model/mode/thinking, running state, queue size, progress mode, tokens, cost, dialog age, project and working directory.
+- `/cancel` — Stop the active task and clear queued prompts.
+- `/help` — Command reference, including advanced commands and aliases.
+
+### Advanced commands and aliases
+
+- `/new-project <path>` (alias `/newproject`) — Create the folder if missing and start a fresh conversation rooted there; the current dialog is archived.
+- `/import [id|path]` (alias `/local`) — Continue a local OMP session via `--fork` (original is read-only); without arguments shows a paged local-session picker.
+- `/thinking [level]` (alias `/effort`) — Select only effort levels advertised by the current model.
+- `/mode [yolo|write|always-ask]` (alias `/approval`) — Tool approval policy; labels are honest about headless behavior.
+- `/export` — Owner DM only: send the current session JSONL as a document.
+- `/workspace` — Owner DM only: paged project file browser with directory navigation, file download, and copy-path (`copy_text`) buttons.
+- `/tools` — List tools available in the installed omp build.
+- `/topic [add|list|enable]` — Manage connected forum topics.
+- `/keyboard`, `/hide` — Show/hide optional persistent quick buttons (Новый · Диалоги · Модель · Размышления · Стоп · Статус).
 
 `omp -p` is headless: `yolo` permits read/write/exec, `write` permits read/write and blocks exec,
-while `always-ask` permits read-only operations and blocks write/exec because Telegram approval prompts are not implemented.
+while `always-ask` permits read-only operations and blocks write/exec because Telegram approval prompts are not implemented. There are no interactive approval cards or steering controls in this version. Settings, queue entries, and progress mode are in-memory and reset when the bot restarts.
 
 ---
 
